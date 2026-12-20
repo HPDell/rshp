@@ -8,7 +8,7 @@ use gpui::{
 
 use crate::{
     GroupId, GroupUpdate, LayerGroup, LayerId, LayerNode, LayerTree, LayerTreeError, LayerTreeNode,
-    LoadOptions, MapError, VectorDataset, VectorLayer, Viewport, crs_display_label,
+    LoadOptions, MapError, VectorDataset, VectorLayer, Viewport,
 };
 
 const PALETTE: [u32; 6] = [0x2563eb, 0xdc2626, 0x059669, 0x9333ea, 0xd97706, 0x0891b2];
@@ -279,15 +279,6 @@ impl Render for MapView {
         let canvas_bounds = Rc::clone(&self.canvas_bounds);
         let fit_pending = Rc::clone(&self.fit_pending);
         let style = self.style;
-        let file_name = tree
-            .metadata()
-            .and_then(|metadata| metadata.path.file_name())
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| tree.group(tree.root()).expect("root group").name.clone());
-        let target_crs = tree
-            .metadata()
-            .map(|metadata| crs_display_label(&metadata.target_crs))
-            .unwrap_or_default();
 
         div()
             .flex()
@@ -295,46 +286,6 @@ impl Render for MapView {
             .size_full()
             .bg(style.background)
             .text_color(rgb(0x172033))
-            .child(
-                div()
-                    .h_10()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_3()
-                    .border_b_1()
-                    .border_color(rgb(0xd8dee9))
-                    .bg(rgb(0xffffff))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(file_name)
-                            .child(format!("{} features", tree.feature_count()))
-                            .child(target_crs),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(button("-", cx, |this, cx| this.zoom_by(0.8, cx)))
-                            .child(button("+", cx, |this, cx| this.zoom_by(1.25, cx)))
-                            .child(button("Fit", cx, |this, cx| this.fit(cx)))
-                            .child(
-                                div()
-                                    .pl_2()
-                                    .text_xs()
-                                    .text_color(rgb(0x64748b))
-                                    .child("Drag to pan | Wheel to zoom"),
-                            ),
-                    ),
-            )
             .child(
                 div()
                     .relative()
@@ -382,6 +333,18 @@ impl Render for MapView {
                         )
                         .size_full(),
                     )
+                    .child(
+                        div()
+                            .absolute()
+                            .right_3()
+                            .bottom_3()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(button("+", cx, |this, cx| this.zoom_by(1.25, cx)))
+                            .child(button("-", cx, |this, cx| this.zoom_by(0.8, cx)))
+                            .child(button("Fit", cx, |this, cx| this.fit(cx))),
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _, _| {
@@ -428,12 +391,17 @@ fn button(
     div()
         .id(label)
         .debug_selector(|| label.to_string())
-        .px_2()
-        .py_1()
+        .w_10()
+        .h_8()
+        .flex()
+        .items_center()
+        .justify_center()
         .rounded_md()
         .border_1()
         .border_color(rgb(0xcbd5e1))
-        .bg(rgb(0xf8fafc))
+        .bg(rgb(0xffffff))
+        .shadow_md()
+        .text_sm()
         .hover(|style| style.bg(rgb(0xe2e8f0)))
         .child(label)
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))

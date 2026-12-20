@@ -7,7 +7,7 @@
 - `VectorDataset`：读取 Shapefile、GeoJSON、GeoPackage 等矢量数据并保留源 CRS。
 - `Feature`、`Attribute`、`AttributeValue`：按字段顺序保存要素属性，支持空值、整数、浮点数和文本。
 - `LayerTree`：管理图层组、矢量图层、父子关系和显隐状态。
-- `MapView`：绘制可见图层，提供平移、缩放、Fit 和 CRS 重投影。
+- `MapView`：绘制可见图层，提供平移、缩放、右下角浮动缩放按钮、Fit 和 CRS 重投影。
 - `Viewport`：处理地图坐标与屏幕坐标转换。
 - `CrsInfo`：保存 CRS 定义和显示名称。
 

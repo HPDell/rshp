@@ -37,6 +37,18 @@ fn pan_zoom_and_fit(cx: &mut TestAppContext) {
     assert_ne!(zoomed.center, panned.center);
 
     let fit_bounds = cx.debug_bounds("Fit").expect("Fit button bounds");
+    let zoom_in_bounds = cx.debug_bounds("+").expect("zoom in button bounds");
+    let zoom_out_bounds = cx.debug_bounds("-").expect("zoom out button bounds");
+    let (width, height) = cx.update(|window, _| {
+        (
+            f32::from(window.bounds().size.width),
+            f32::from(window.bounds().size.height),
+        )
+    });
+    assert!(f32::from(zoom_in_bounds.origin.x) > width - 80.0);
+    assert!(f32::from(zoom_in_bounds.origin.y) > height / 2.0);
+    assert!(zoom_in_bounds.origin.y < zoom_out_bounds.origin.y);
+    assert!(zoom_out_bounds.origin.y < fit_bounds.origin.y);
     cx.simulate_click(fit_bounds.center(), Default::default());
     let fitted = cx.read(|cx| view.read(cx).viewport());
     assert!((fitted.center.x - initial.center.x).abs() < 1e-6);
