@@ -1,0 +1,55 @@
+{
+  "type": "FeatureCollection",
+  "name": "demo",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": { "name": "Park" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [[120.10, 30.22], [120.20, 30.22], [120.20, 30.32], [120.10, 30.32], [120.10, 30.22]],
+          [[120.13, 30.25], [120.13, 30.28], [120.16, 30.28], [120.16, 30.25], [120.13, 30.25]]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Island" },
+      "geometry": {
+        "type": "MultiPolygon",
+        "coordinates": [
+          [[[120.22, 30.24], [120.27, 30.24], [120.27, 30.29], [120.22, 30.29], [120.22, 30.24]]],
+          [[[120.08, 30.34], [120.13, 30.34], [120.13, 30.37], [120.08, 30.37], [120.08, 30.34]]]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "River" },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [[120.06, 30.19], [120.11, 30.25], [120.09, 30.30], [120.15, 30.35], [120.25, 30.38]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Roads" },
+      "geometry": {
+        "type": "MultiLineString",
+        "coordinates": [
+          [[120.07, 30.27], [120.29, 30.27]],
+          [[120.18, 30.18], [120.18, 30.39]]
+        ]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Stations" },
+      "geometry": {
+        "type": "MultiPoint",
+        "coordinates": [[120.12, 30.23], [120.18, 30.27], [120.23, 30.31], [120.11, 30.35]]
+      }
+    }
+  ]
+}

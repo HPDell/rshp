@@ -1,0 +1,15 @@
+[package]
+name = "rshper"
+version = "0.2.0"
+edition.workspace = true
+license.workspace = true
+description = "A GPUI vector data viewer built on rshp"
+
+[dependencies]
+rshp = { path = "../rshp", version = "0.2.0" }
+gpui.workspace = true
+proj-sys.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

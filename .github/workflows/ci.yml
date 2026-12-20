@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rshp: ${{ steps.filter.outputs.rshp }}
+      rshper: ${{ steps.filter.outputs.rshper }}
+      native: ${{ steps.filter.outputs.native }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            rshp:
+              - 'rshp/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            rshper:
+              - 'rshper/**'
+              - 'rshp/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            native:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '**/Cargo.toml'
+
+  test-rshp:
+    needs: changes
+    if: needs.changes.outputs.rshp == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgdal-dev libgeos-dev libproj-dev proj-data libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libxcb1-dev
+      - run: cargo test -p rshp
+
+  test-rshper:
+    needs: changes
+    if: needs.changes.outputs.rshper == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgdal-dev libgeos-dev libproj-dev proj-data libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libxcb1-dev
+      - run: cargo test -p rshper
+
+  workspace:
+    needs: [test-rshp, test-rshper]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgdal-dev libgeos-dev libproj-dev proj-data libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libxcb1-dev
+      - run: cargo fmt --all -- --check
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  graphical-e2e:
+    needs: [changes, workspace]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.native == 'true'
+    runs-on: [self-hosted, linux, graphical]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run application interaction tests
+        run: cargo test -p rshper layer_and_crs_controls
+      - name: Open a real vector file in rshper
+        run: |
+          set +e
+          timeout 15s cargo run -p rshper -- rshp/examples/data/demo.geojson
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ] && [ "$status" -ne 124 ]; then
+            exit "$status"
+          fi
