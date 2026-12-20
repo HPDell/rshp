@@ -1,10 +1,16 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use gpui::{
-    Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Render, SharedString, Window,
-    div, prelude::*, rgb,
+    AnyElement, Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Render,
+    SharedString, Window, div, prelude::*, px, rgb,
 };
-use rshp::{CrsInfo, LayerId, LayerTree, LoadOptions, MapError, MapView, VectorDataset};
+use rshp::{
+    CrsInfo, GroupId, LayerId, LayerTree, LayerTreeNode, LoadOptions, MapError, MapView,
+    VectorDataset,
+};
 
 use crate::crs::{CrsDatabase, CrsEntry};
 
@@ -22,6 +28,8 @@ pub struct RshperApp {
     selected_layer: Option<LayerId>,
     attributes_open: bool,
     attribute_page: usize,
+    layers_panel_open: bool,
+    collapsed_groups: HashSet<GroupId>,
     current_file: Option<PathBuf>,
     error: Option<String>,
 }
@@ -43,6 +51,8 @@ impl RshperApp {
             selected_layer: None,
             attributes_open: false,
             attribute_page: 0,
+            layers_panel_open: false,
+            collapsed_groups: HashSet::new(),
             current_file: None,
             error,
         }
@@ -72,7 +82,10 @@ impl RshperApp {
         let first_source = dataset.layers[0].source_crs.clone();
         let tree = tree_from_dataset(dataset);
         self.selected_layer = tree.layers().next().map(|node| node.id);
+        self.layers_panel_open = tree.layers().count() > 1;
+        self.attributes_open = false;
         self.attribute_page = 0;
+        self.collapsed_groups.clear();
         self.map.update(cx, |map, cx| map.set_tree(tree, cx));
         if self.crs.is_none() {
             self.crs = Some(first_source);
@@ -320,6 +333,191 @@ impl RshperApp {
             )
     }
 
+    fn toggle_layers_panel(&mut self, cx: &mut Context<Self>) {
+        self.layers_panel_open = !self.layers_panel_open;
+        cx.notify();
+    }
+
+    fn toggle_group_collapsed(&mut self, id: GroupId, cx: &mut Context<Self>) {
+        if !self.collapsed_groups.remove(&id) {
+            self.collapsed_groups.insert(id);
+        }
+        cx.notify();
+    }
+
+    fn toggle_group_visible(&mut self, id: GroupId, visible: bool, cx: &mut Context<Self>) {
+        let result = self
+            .map
+            .update(cx, |map, cx| map.set_group_visible(id, visible, cx));
+        if let Err(error) = result {
+            self.error = Some(error.to_string());
+        }
+        cx.notify();
+    }
+
+    fn render_layers_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let children = self
+            .map
+            .read(cx)
+            .tree()
+            .group(self.map.read(cx).tree().root())
+            .map(|group| group.children().to_vec())
+            .unwrap_or_default();
+        let nodes = children
+            .into_iter()
+            .map(|node| self.render_layer_node(node, 0, true, cx))
+            .collect::<Vec<_>>();
+
+        div()
+            .w_64()
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(rgb(0xcbd5e1))
+            .bg(rgb(0xffffff))
+            .child(
+                div()
+                    .h_10()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(rgb(0xe2e8f0))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Layers"),
+                    )
+                    .child(
+                        div()
+                            .id("layers-close")
+                            .debug_selector(|| "layers-close".into())
+                            .text_xs()
+                            .text_color(rgb(0x64748b))
+                            .child("Hide")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_layers_panel(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("layer-tree")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .children(nodes),
+            )
+    }
+
+    fn render_layer_node(
+        &mut self,
+        node: LayerTreeNode,
+        depth: usize,
+        parent_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            LayerTreeNode::Group(id) => {
+                let (name, visible, children) = self
+                    .map
+                    .read(cx)
+                    .tree()
+                    .group(id)
+                    .map(|group| (group.name.clone(), group.visible, group.children().to_vec()))
+                    .unwrap_or_default();
+                let effective_visible = parent_visible && visible;
+                let collapsed = self.collapsed_groups.contains(&id);
+                let child_nodes = if collapsed {
+                    Vec::new()
+                } else {
+                    children
+                        .into_iter()
+                        .map(|child| {
+                            self.render_layer_node(child, depth + 1, effective_visible, cx)
+                        })
+                        .collect::<Vec<_>>()
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .pl(px(8.0 + depth as f32 * 16.0))
+                            .py_1()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("group-toggle-{}", id.0)))
+                                    .debug_selector(|| format!("group-toggle-{}", id.0))
+                                    .w_4()
+                                    .child(if collapsed { "+" } else { "-" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_group_collapsed(id, cx);
+                                    })),
+                            )
+                            .child(checkbox(
+                                effective_visible,
+                                format!("group-visible-{}", id.0),
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_group_visible(id, !visible, cx);
+                                }),
+                            ))
+                            .child(name),
+                    )
+                    .children(child_nodes)
+                    .into_any()
+            }
+            LayerTreeNode::Layer(id) => {
+                let (name, visible) = self
+                    .map
+                    .read(cx)
+                    .tree()
+                    .layer_node(id)
+                    .map(|node| (node.data.name.clone(), node.visible))
+                    .unwrap_or_default();
+                let selected = self.selected_layer == Some(id);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl(px(8.0 + depth as f32 * 16.0))
+                    .py_1()
+                    .rounded_md()
+                    .bg(if selected {
+                        rgb(0xdbeafe)
+                    } else {
+                        rgb(0xffffff)
+                    })
+                    .child(checkbox(
+                        parent_visible && visible,
+                        format!("layer-{}", id.0),
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_layer(id, !visible, cx);
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id(("layer-name", id.0))
+                            .debug_selector(|| format!("layer-select-{}", id.0))
+                            .flex_1()
+                            .child(name)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_layer(id, cx);
+                            })),
+                    )
+                    .into_any()
+            }
+        }
+    }
+
     fn toggle_attributes(&mut self, cx: &mut Context<Self>) {
         if self.selected_layer.is_none() {
             self.selected_layer = self.map.read(cx).tree().layers().next().map(|node| node.id);
@@ -427,7 +625,7 @@ impl RshperApp {
         }
 
         div()
-            .h_72()
+            .h_96()
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -466,7 +664,7 @@ impl RshperApp {
                     .id("attributes-table")
                     .flex_1()
                     .min_h_0()
-                    .overflow_x_scroll()
+                    .overflow_scroll()
                     .child(
                         div()
                             .min_w_full()
@@ -539,13 +737,6 @@ impl RshperApp {
 
 impl Render for RshperApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let layers = self
-            .map
-            .read(cx)
-            .tree()
-            .layers()
-            .map(|node| (node.id, node.data.name.clone(), node.visible))
-            .collect::<Vec<_>>();
         let crs_label = self
             .crs
             .as_ref()
@@ -570,6 +761,11 @@ impl Render for RshperApp {
         } else {
             None
         };
+        let layers_panel = if self.layers_panel_open {
+            Some(self.render_layers_panel(cx))
+        } else {
+            None
+        };
 
         div()
             .flex()
@@ -591,6 +787,9 @@ impl Render for RshperApp {
                     .bg(rgb(0xffffff))
                     .child(menu_button("Open", cx, |this, cx| this.prompt_open(cx)))
                     .child(menu_button("Quit", cx, |_, cx| cx.quit()))
+                    .child(menu_button("Layers", cx, |this, cx| {
+                        this.toggle_layers_panel(cx)
+                    }))
                     .child(menu_button("Attributes", cx, |this, cx| {
                         this.toggle_attributes(cx)
                     }))
@@ -609,66 +808,7 @@ impl Render for RshperApp {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        div()
-                            .w_64()
-                            .h_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .border_r_1()
-                            .border_color(rgb(0xcbd5e1))
-                            .bg(rgb(0xffffff))
-                            .child(
-                                div()
-                                    .h_10()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .px_3()
-                                    .border_b_1()
-                                    .border_color(rgb(0xe2e8f0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("Layers"),
-                            )
-                            .child(div().flex().flex_col().p_2().gap_1().children(
-                                layers.into_iter().map(|(id, name, visible)| {
-                                    let selected = self.selected_layer == Some(id);
-                                    div()
-                                        .id(("layer", id.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .bg(if selected {
-                                            rgb(0xdbeafe)
-                                        } else {
-                                            rgb(0xffffff)
-                                        })
-                                        .child(
-                                            div()
-                                                .id(("visibility", id.0))
-                                                .debug_selector(|| format!("layer-{}", id.0))
-                                                .child(if visible { "[x]" } else { "[ ]" })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_layer(id, !visible, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("layer-name", id.0))
-                                                .debug_selector(|| format!("layer-select-{}", id.0))
-                                                .flex_1()
-                                                .child(name)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.select_layer(id, cx);
-                                                })),
-                                        )
-                                }),
-                            )),
-                    )
+                    .children(layers_panel)
                     .child(div().flex_1().min_w_0().child(self.map.clone())),
             )
             .children(attributes)
@@ -687,6 +827,33 @@ impl Render for RshperApp {
                     .child(status),
             )
     }
+}
+
+fn checkbox<F>(checked: bool, selector: String, on_click: F) -> impl IntoElement + use<F>
+where
+    F: Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+{
+    div()
+        .id(SharedString::from(selector.clone()))
+        .debug_selector(|| selector)
+        .w_4()
+        .h_4()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(0x64748b))
+        .bg(if checked {
+            rgb(0x2563eb)
+        } else {
+            rgb(0xffffff)
+        })
+        .text_xs()
+        .text_color(rgb(0xffffff))
+        .child(if checked { "✓" } else { "" })
+        .on_click(on_click)
 }
 
 fn menu_button<F>(
@@ -776,6 +943,8 @@ mod tests {
             "EPSG:4326"
         );
 
+        let layers_menu = cx.debug_bounds("menu-Layers").expect("layers menu");
+        cx.simulate_click(layers_menu.center(), Default::default());
         let layer = cx.debug_bounds("layer-1").expect("layer button");
         cx.simulate_click(layer.center(), Default::default());
         assert_eq!(
@@ -858,9 +1027,89 @@ mod tests {
         cx.simulate_click(menu.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).attributes_open));
 
+        let layers_menu = cx.debug_bounds("menu-Layers").expect("layers menu");
+        cx.simulate_click(layers_menu.center(), Default::default());
         let layer = cx.debug_bounds("layer-select-1").expect("select layer");
         cx.simulate_click(layer.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).attributes_open));
         assert_eq!(cx.read(|cx| view.read(cx).selected_layer).unwrap().0, 1);
+    }
+
+    #[gpui::test]
+    fn multiple_layers_expand_tree_by_default(cx: &mut TestAppContext) {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/multi.gpkg");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut app = RshperApp::new(cx);
+            app.open_and_report(path, cx);
+            app
+        });
+        assert!(cx.read(|cx| view.read(cx).layers_panel_open));
+        assert!(!cx.read(|cx| view.read(cx).attributes_open));
+        assert!(cx.debug_bounds("layer-1").is_some());
+        assert!(cx.debug_bounds("layer-2").is_some());
+        assert_eq!(
+            cx.read(|cx| view.read(cx).map.read(cx).tree().visible_layers().len()),
+            1
+        );
+    }
+
+    #[gpui::test]
+    fn layer_tree_controls(cx: &mut TestAppContext) {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut app = RshperApp::new(cx);
+            app.open_and_report(path, cx);
+            app
+        });
+
+        assert!(!cx.read(|cx| view.read(cx).layers_panel_open));
+        assert!(!cx.read(|cx| view.read(cx).attributes_open));
+        let menu = cx.debug_bounds("menu-Layers").expect("layers menu");
+        cx.simulate_click(menu.center(), Default::default());
+        assert!(cx.read(|cx| view.read(cx).layers_panel_open));
+
+        let close = cx.debug_bounds("layers-close").expect("close layer tree");
+        cx.simulate_click(close.center(), Default::default());
+        assert!(!cx.read(|cx| view.read(cx).layers_panel_open));
+        let menu = cx.debug_bounds("menu-Layers").expect("layers menu");
+        cx.simulate_click(menu.center(), Default::default());
+        assert!(cx.read(|cx| view.read(cx).layers_panel_open));
+        assert!(cx.debug_bounds("layer-1").is_some());
+
+        view.update(cx, |app, cx| {
+            let root = app.map.read(cx).tree().root();
+            let layer = app.map.read(cx).tree().layers().next().unwrap().id;
+            let group = app
+                .map
+                .update(cx, |map, cx| map.add_group(root, "Group", cx))
+                .unwrap();
+            app.map
+                .update(cx, |map, cx| map.attach_layer(group, layer, cx))
+                .unwrap();
+            cx.notify();
+        });
+
+        let toggle = cx.debug_bounds("group-toggle-2").expect("collapse group");
+        cx.simulate_click(toggle.center(), Default::default());
+        assert!(cx.read(|cx| view.read(cx).collapsed_groups.contains(&GroupId(2))));
+        cx.simulate_click(toggle.center(), Default::default());
+        assert!(!cx.read(|cx| view.read(cx).collapsed_groups.contains(&GroupId(2))));
+        assert!(cx.debug_bounds("layer-1").is_some());
+
+        let visible = cx
+            .debug_bounds("group-visible-2")
+            .expect("group visibility");
+        cx.simulate_click(visible.center(), Default::default());
+        assert_eq!(
+            cx.read(|cx| view.read(cx).map.read(cx).tree().visible_layers().len()),
+            0
+        );
+        cx.simulate_click(visible.center(), Default::default());
+        assert_eq!(
+            cx.read(|cx| view.read(cx).map.read(cx).tree().visible_layers().len()),
+            1
+        );
     }
 }
