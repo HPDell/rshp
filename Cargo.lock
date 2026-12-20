@@ -4609,6 +4609,7 @@ dependencies = [
  "geos",
  "gpui",
  "libc",
+ "lyon",
  "proj",
  "thiserror 2.0.21",
 ]

@@ -11,6 +11,7 @@ gdal = { version = "0.19.0", features = ["bindgen"] }
 geo-types = "0.7.18"
 geos = { version = "11.3.1", features = ["geo", "v3_8_0"] }
 gpui = "0.2.2"
+lyon = "1.0.19"
 libc = "=0.2.189"
 proj = "0.32.0"
 proj-sys = "0.28.0"

@@ -1,5 +1,6 @@
 mod app;
 mod crs;
+mod symbology;
 
 use std::path::PathBuf;
 

@@ -1,14 +1,15 @@
-use std::{cell::Cell, path::Path, rc::Rc, sync::Arc};
+use std::{cell::Cell, collections::BTreeMap, path::Path, rc::Rc, sync::Arc};
 
-use geo_types::{Coord, Geometry, LineString, Polygon};
 use gpui::{
-    Bounds, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Point,
-    Render, ScrollDelta, ScrollWheelEvent, Window, canvas, div, point, prelude::*, px, rgb,
+    Bounds, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render,
+    ScrollDelta, ScrollWheelEvent, Window, canvas, div, prelude::*, px, rgb,
 };
 
 use crate::{
     GroupId, GroupUpdate, LayerGroup, LayerId, LayerNode, LayerTree, LayerTreeError, LayerTreeNode,
     LoadOptions, MapError, VectorDataset, VectorLayer, Viewport,
+    renderer::{ImageCache, paint_feature},
+    symbology::{Color, LayerSymbology},
 };
 
 const PALETTE: [u32; 6] = [0x2563eb, 0xdc2626, 0x059669, 0x9333ea, 0xd97706, 0x0891b2];
@@ -41,6 +42,8 @@ pub struct MapView {
     fit_pending: Rc<Cell<bool>>,
     dragging_from: Option<Point<Pixels>>,
     style: MapStyle,
+    symbology: BTreeMap<LayerId, LayerSymbology>,
+    images: ImageCache,
 }
 
 impl MapView {
@@ -64,6 +67,8 @@ impl MapView {
             fit_pending: Rc::new(Cell::new(true)),
             dragging_from: None,
             style: MapStyle::default(),
+            symbology: BTreeMap::new(),
+            images: ImageCache::default(),
         }
     }
 
@@ -88,6 +93,7 @@ impl MapView {
 
     pub fn set_tree(&mut self, tree: LayerTree, cx: &mut Context<Self>) {
         self.tree = Arc::new(tree);
+        self.symbology.clear();
         self.fit_pending.set(true);
         cx.notify();
     }
@@ -157,6 +163,7 @@ impl MapView {
         id: LayerId,
         cx: &mut Context<Self>,
     ) -> Result<(), LayerTreeError> {
+        self.symbology.remove(&id);
         self.change_tree(cx, |tree| tree.remove_layer(id))
     }
 
@@ -232,6 +239,20 @@ impl MapView {
         cx.notify();
     }
 
+    pub fn layer_symbology(&self, id: LayerId) -> Option<&LayerSymbology> {
+        self.symbology.get(&id)
+    }
+
+    pub fn set_layer_symbology(
+        &mut self,
+        id: LayerId,
+        symbology: LayerSymbology,
+        cx: &mut Context<Self>,
+    ) {
+        self.symbology.insert(id, symbology);
+        cx.notify();
+    }
+
     pub fn viewport(&self) -> Viewport {
         self.viewport.get()
     }
@@ -275,6 +296,8 @@ impl Render for MapView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tree = Arc::clone(&self.tree);
         let paint_tree = Arc::clone(&tree);
+        let layer_styles = self.symbology.clone();
+        let images = Rc::clone(&self.images);
         let viewport = Rc::clone(&self.viewport);
         let canvas_bounds = Rc::clone(&self.canvas_bounds);
         let fit_pending = Rc::clone(&self.fit_pending);
@@ -310,21 +333,30 @@ impl Render for MapView {
                                 }
                                 viewport.get()
                             },
-                            move |bounds, viewport, window, _| {
+                            move |bounds, viewport, window, cx| {
                                 let visible = viewport.visible_bounds(bounds);
-                                for (layer_index, layer) in
-                                    paint_tree.visible_layers().into_iter().enumerate()
+                                for (layer_index, (layer_id, layer)) in
+                                    paint_tree.visible_layer_entries().into_iter().enumerate()
                                 {
-                                    let color = rgb(PALETTE[layer_index % PALETTE.len()]);
+                                    let color = Color::new(
+                                        ((PALETTE[layer_index % PALETTE.len()] >> 16) & 0xff) as u8,
+                                        ((PALETTE[layer_index % PALETTE.len()] >> 8) & 0xff) as u8,
+                                        (PALETTE[layer_index % PALETTE.len()] & 0xff) as u8,
+                                    );
+                                    let symbology = layer_styles
+                                        .get(&layer_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| LayerSymbology::new(color));
                                     for feature in &layer.features {
                                         if feature.bounds.intersects(visible) {
-                                            paint_geometry(
-                                                &feature.geometry,
+                                            paint_feature(
+                                                feature,
+                                                &symbology,
                                                 viewport,
                                                 bounds,
-                                                color.into(),
-                                                style,
+                                                images.clone(),
                                                 window,
+                                                cx,
                                             );
                                         }
                                     }
@@ -405,198 +437,4 @@ fn button(
         .hover(|style| style.bg(rgb(0xe2e8f0)))
         .child(label)
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
-}
-
-fn paint_geometry(
-    geometry: &Geometry<f64>,
-    viewport: Viewport,
-    bounds: Bounds<Pixels>,
-    color: Hsla,
-    style: MapStyle,
-    window: &mut Window,
-) {
-    match geometry {
-        Geometry::Point(point) => paint_point(point.0, viewport, bounds, color, style, window),
-        Geometry::MultiPoint(points) => {
-            for point in &points.0 {
-                paint_point(point.0, viewport, bounds, color, style, window);
-            }
-        }
-        Geometry::Line(line) => {
-            let line_string = LineString(vec![line.start, line.end]);
-            paint_line(&line_string, viewport, bounds, color, style, window);
-        }
-        Geometry::LineString(line_string) => {
-            paint_line(line_string, viewport, bounds, color, style, window)
-        }
-        Geometry::MultiLineString(line_strings) => {
-            for line_string in &line_strings.0 {
-                paint_line(line_string, viewport, bounds, color, style, window);
-            }
-        }
-        Geometry::Polygon(polygon) => {
-            paint_polygon(polygon, viewport, bounds, color, style, window)
-        }
-        Geometry::MultiPolygon(polygons) => {
-            for polygon in &polygons.0 {
-                paint_polygon(polygon, viewport, bounds, color, style, window);
-            }
-        }
-        Geometry::GeometryCollection(collection) => {
-            for geometry in &collection.0 {
-                paint_geometry(geometry, viewport, bounds, color, style, window);
-            }
-        }
-        Geometry::Rect(rect) => {
-            let min = rect.min();
-            let max = rect.max();
-            let polygon = Polygon::new(
-                LineString(vec![
-                    Coord { x: min.x, y: min.y },
-                    Coord { x: max.x, y: min.y },
-                    Coord { x: max.x, y: max.y },
-                    Coord { x: min.x, y: max.y },
-                    Coord { x: min.x, y: min.y },
-                ]),
-                Vec::new(),
-            );
-            paint_polygon(&polygon, viewport, bounds, color, style, window);
-        }
-        Geometry::Triangle(triangle) => {
-            let polygon = Polygon::new(
-                LineString(vec![
-                    triangle.v1(),
-                    triangle.v2(),
-                    triangle.v3(),
-                    triangle.v1(),
-                ]),
-                Vec::new(),
-            );
-            paint_polygon(&polygon, viewport, bounds, color, style, window);
-        }
-    }
-}
-
-fn paint_point(
-    coordinate: Coord<f64>,
-    viewport: Viewport,
-    bounds: Bounds<Pixels>,
-    color: Hsla,
-    style: MapStyle,
-    window: &mut Window,
-) {
-    let center = viewport.map_to_screen(coordinate, bounds);
-    let radius = px(style.point_radius);
-    let mut builder = PathBuilder::fill();
-    builder.move_to(point(center.x + radius, center.y));
-    builder.arc_to(
-        point(radius, radius),
-        px(0.0),
-        false,
-        false,
-        point(center.x - radius, center.y),
-    );
-    builder.arc_to(
-        point(radius, radius),
-        px(0.0),
-        false,
-        false,
-        point(center.x + radius, center.y),
-    );
-    builder.close();
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
-}
-
-fn add_line(
-    builder: &mut PathBuilder,
-    line: &LineString<f64>,
-    viewport: Viewport,
-    bounds: Bounds<Pixels>,
-) {
-    if line.0.len() < 2 {
-        return;
-    }
-    for (index, coordinate) in line.0.iter().enumerate() {
-        let position = viewport.map_to_screen(*coordinate, bounds);
-        if index == 0 {
-            builder.move_to(position);
-        } else {
-            builder.line_to(position);
-        }
-    }
-}
-
-fn paint_line(
-    line: &LineString<f64>,
-    viewport: Viewport,
-    bounds: Bounds<Pixels>,
-    color: Hsla,
-    style: MapStyle,
-    window: &mut Window,
-) {
-    if line.0.is_empty() {
-        return;
-    }
-    if line.0.len() == 1 {
-        paint_point(line.0[0], viewport, bounds, color, style, window);
-        return;
-    }
-    let mut builder = PathBuilder::stroke(px(style.line_width));
-    add_line(&mut builder, line, viewport, bounds);
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
-    }
-}
-
-fn paint_polygon(
-    polygon: &Polygon<f64>,
-    viewport: Viewport,
-    bounds: Bounds<Pixels>,
-    color: Hsla,
-    style: MapStyle,
-    window: &mut Window,
-) {
-    if polygon.exterior().0.is_empty() {
-        return;
-    }
-
-    let mut fill = PathBuilder::fill();
-    add_ring(&mut fill, polygon.exterior(), viewport, bounds);
-    for ring in polygon.interiors() {
-        add_ring(&mut fill, ring, viewport, bounds);
-    }
-    if let Ok(path) = fill.build() {
-        window.paint_path(path, color.alpha(style.polygon_opacity));
-    }
-
-    let mut stroke = PathBuilder::stroke(px(style.line_width));
-    add_ring(&mut stroke, polygon.exterior(), viewport, bounds);
-    for ring in polygon.interiors() {
-        add_ring(&mut stroke, ring, viewport, bounds);
-    }
-    if let Ok(path) = stroke.build() {
-        window.paint_path(path, color);
-    }
-}
-
-fn add_ring(
-    builder: &mut PathBuilder,
-    ring: &LineString<f64>,
-    viewport: Viewport,
-    bounds: Bounds<Pixels>,
-) {
-    if ring.0.is_empty() {
-        return;
-    }
-    for (index, coordinate) in ring.0.iter().enumerate() {
-        let position = viewport.map_to_screen(*coordinate, bounds);
-        if index == 0 {
-            builder.move_to(position);
-        } else {
-            builder.line_to(position);
-        }
-    }
-    builder.close();
 }

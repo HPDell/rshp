@@ -1,5 +1,7 @@
 mod layer_tree;
 mod map_view;
+mod renderer;
+pub mod symbology;
 mod vector;
 mod viewport;
 

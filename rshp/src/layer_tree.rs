@@ -305,6 +305,13 @@ impl LayerTree {
     }
 
     pub fn visible_layers(&self) -> Vec<&VectorLayer> {
+        self.visible_layer_entries()
+            .into_iter()
+            .map(|(_, layer)| layer)
+            .collect()
+    }
+
+    pub fn visible_layer_entries(&self) -> Vec<(LayerId, &VectorLayer)> {
         let mut layers = Vec::new();
         self.collect_visible_layers(self.root, &mut layers);
         layers
@@ -404,7 +411,11 @@ impl LayerTree {
         }
     }
 
-    fn collect_visible_layers<'a>(&'a self, id: GroupId, layers: &mut Vec<&'a VectorLayer>) {
+    fn collect_visible_layers<'a>(
+        &'a self,
+        id: GroupId,
+        layers: &mut Vec<(LayerId, &'a VectorLayer)>,
+    ) {
         let Some(group) = self.groups.get(&id) else {
             return;
         };
@@ -418,7 +429,7 @@ impl LayerTree {
                     if let Some(node) = self.layers.get(layer)
                         && node.visible
                     {
-                        layers.push(&node.data);
+                        layers.push((*layer, &node.data));
                     }
                 }
             }

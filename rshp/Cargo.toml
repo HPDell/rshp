@@ -10,6 +10,7 @@ gdal.workspace = true
 geo-types.workspace = true
 geos.workspace = true
 gpui.workspace = true
+lyon.workspace = true
 proj.workspace = true
 thiserror.workspace = true
 

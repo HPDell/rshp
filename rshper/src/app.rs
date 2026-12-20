@@ -12,26 +12,30 @@ use rshp::{
     VectorDataset,
 };
 
-use crate::crs::{CrsDatabase, CrsEntry};
+use crate::{
+    crs::{CrsDatabase, CrsEntry},
+    symbology::SymbologyEditor,
+};
 
 const CRS_PAGE_SIZE: usize = 8;
 const ATTRIBUTE_PAGE_SIZE: usize = 10;
 
 pub struct RshperApp {
-    map: Entity<MapView>,
+    pub(crate) map: Entity<MapView>,
     crs: Option<CrsInfo>,
     crs_database: CrsDatabase,
     crs_picker_open: bool,
     crs_query: String,
     crs_page: usize,
     crs_focus: FocusHandle,
-    selected_layer: Option<LayerId>,
+    pub(crate) selected_layer: Option<LayerId>,
     attributes_open: bool,
     attribute_page: usize,
     layers_panel_open: bool,
     collapsed_groups: HashSet<GroupId>,
+    pub(crate) symbology_editor: SymbologyEditor,
     current_file: Option<PathBuf>,
-    error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 impl RshperApp {
@@ -53,6 +57,7 @@ impl RshperApp {
             attribute_page: 0,
             layers_panel_open: false,
             collapsed_groups: HashSet::new(),
+            symbology_editor: SymbologyEditor::default(),
             current_file: None,
             error,
         }
@@ -756,6 +761,11 @@ impl Render for RshperApp {
         } else {
             None
         };
+        let symbology_editor = if self.symbology_editor.open {
+            Some(self.render_symbology_editor(cx))
+        } else {
+            None
+        };
         let attributes = if self.attributes_open {
             Some(self.render_attributes(cx))
         } else {
@@ -790,6 +800,9 @@ impl Render for RshperApp {
                     .child(menu_button("Layers", cx, |this, cx| {
                         this.toggle_layers_panel(cx)
                     }))
+                    .child(menu_button("Symbology", cx, |this, cx| {
+                        this.toggle_symbology_editor(cx)
+                    }))
                     .child(menu_button("Attributes", cx, |this, cx| {
                         this.toggle_attributes(cx)
                     }))
@@ -803,6 +816,7 @@ impl Render for RshperApp {
                     ),
             )
             .children(crs_picker)
+            .children(symbology_editor)
             .child(
                 div()
                     .flex()
@@ -897,6 +911,7 @@ fn tree_from_dataset(dataset: VectorDataset) -> LayerTree {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+    use rshp::symbology::{PointShape, Scale, SymbolValue};
 
     #[test]
     fn first_open_uses_first_layer_crs() {
@@ -1033,6 +1048,88 @@ mod tests {
         cx.simulate_click(layer.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).attributes_open));
         assert_eq!(cx.read(|cx| view.read(cx).selected_layer).unwrap().0, 1);
+    }
+
+    #[gpui::test]
+    fn symbology_controls(cx: &mut TestAppContext) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../rshp/examples/data/attributes.geojson");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut app = RshperApp::new(cx);
+            app.open_and_report(path, cx);
+            app
+        });
+
+        let menu = cx.debug_bounds("menu-Symbology").expect("symbology menu");
+        cx.simulate_click(menu.center(), Default::default());
+        assert!(cx.read(|cx| view.read(cx).symbology_editor.open));
+
+        let continuous = cx
+            .debug_bounds("mapping-Continuous")
+            .expect("continuous mapping");
+        cx.simulate_click(continuous.center(), Default::default());
+        let code = cx.debug_bounds("attribute-code").expect("code attribute");
+        cx.simulate_click(code.center(), Default::default());
+        assert!(cx.read(|cx| {
+            let style = view
+                .read(cx)
+                .map
+                .read(cx)
+                .layer_symbology(LayerId(1))
+                .unwrap();
+            matches!(
+                style.points.fill,
+                SymbolValue::Mapped(Scale::Continuous { .. })
+            )
+        }));
+
+        let size = cx.debug_bounds("tab-Size").expect("size tab");
+        cx.simulate_click(size.center(), Default::default());
+        let classified = cx
+            .debug_bounds("mapping-Classified")
+            .expect("classified mapping");
+        cx.simulate_click(classified.center(), Default::default());
+        assert!(cx.read(|cx| {
+            let style = view
+                .read(cx)
+                .map
+                .read(cx)
+                .layer_symbology(LayerId(1))
+                .unwrap();
+            matches!(
+                style.points.size,
+                SymbolValue::Mapped(Scale::Classified { .. })
+            )
+        }));
+
+        let shape_tab = cx.debug_bounds("tab-Shape/Lty").expect("shape tab");
+        cx.simulate_click(shape_tab.center(), Default::default());
+        let square = cx.debug_bounds("shape-Square").expect("square shape");
+        cx.simulate_click(square.center(), Default::default());
+        assert!(cx.read(|cx| {
+            let style = view
+                .read(cx)
+                .map
+                .read(cx)
+                .layer_symbology(LayerId(1))
+                .unwrap();
+            style.points.shape == SymbolValue::Constant(PointShape::Square)
+        }));
+        let hatch = cx.debug_bounds("pattern-hatch").expect("hatch pattern");
+        cx.simulate_click(hatch.center(), Default::default());
+        assert!(cx.read(|cx| {
+            let style = view
+                .read(cx)
+                .map
+                .read(cx)
+                .layer_symbology(LayerId(1))
+                .unwrap();
+            style.polygons.pattern == SymbolValue::Constant(rshp::symbology::FillPattern::Hatch)
+        }));
+
+        let close = cx.debug_bounds("symbology-close").expect("close symbology");
+        cx.simulate_click(close.center(), Default::default());
+        assert!(!cx.read(|cx| view.read(cx).symbology_editor.open));
     }
 
     #[gpui::test]
