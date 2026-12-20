@@ -1,4 +1,146 @@
-# rshp Workspace
+# rshp
+
+`rshp` 是一个基于 Rust、GPUI、GDAL、GEOS 和 PROJ 的矢量地图 Workspace，包含公共地图组件库和桌面矢量查看器 `rshper`。
+
+主要功能：
+
+- 读取 Shapefile、GeoJSON、GeoPackage 等 GDAL 支持的矢量格式。
+- 使用 GEOS 检查并修复几何，使用 PROJ 转换坐标参考系。
+- 绘制点、线、面、多部件几何和多边形洞。
+- 地图平移、以鼠标位置为中心缩放，以及按可见范围 Fit。
+- 树形图层模型，支持图层组、图层 CRUD、关系调整和显隐控制。
+- 读取 PROJ 数据库，搜索并选择其中的坐标参考系。
+
+## 目录
+
+```text
+.
+├── Cargo.toml                 # Workspace 与共享依赖版本
+├── Cargo.lock                 # 可复现构建锁文件
+├── AGENTS.md                  # 开发、验证与发布约定
+├── rshp/                      # 公共地图组件库
+│   ├── Cargo.toml
+│   ├── README.md
+│   ├── src/
+│   │   ├── lib.rs             # 公共 API 导出
+│   │   ├── vector.rs          # GDAL/GEOS/PROJ 数据读取与转换
+│   │   ├── layer_tree.rs      # 树形图层模型
+│   │   ├── map_view.rs        # GPUI 地图组件
+│   │   └── viewport.rs        # 视口和坐标转换
+│   ├── examples/
+│   │   ├── viewer.rs
+│   │   └── data/demo.geojson
+│   └── tests/
+├── rshper/                    # 桌面矢量查看器
+│   ├── Cargo.toml
+│   ├── README.md
+│   └── src/
+│       ├── main.rs            # 应用入口
+│       ├── app.rs             # 菜单、图层列表和应用状态
+│       └── crs.rs             # PROJ 数据库读取与查询
+└── .github/workflows/ci.yml   # 分层 CI
+```
+
+两个包分别维护版本、测试和文档，依赖方向保持为 `rshper → rshp`。
+
+## 环境要求
+
+- 当前 stable Rust 工具链。
+- GDAL、GEOS、PROJ 及 PROJ 数据库。
+- Clang 和 GPUI 所需的桌面图形开发库。
+
+Ubuntu 可安装：
+
+```bash
+sudo apt-get install \
+  libgdal-dev libgeos-dev libproj-dev proj-data libclang-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev \
+  libfontconfig1-dev libfreetype6-dev libxcb1-dev
+```
+
+## 获取与构建
+
+```bash
+git clone git@github.com:HPDell/rshp.git
+cd rshp
+cargo build --workspace --locked
+```
+
+根目录的 `Cargo.lock` 已提交，建议使用 `--locked` 进行可复现构建。
+
+## 使用 rshper
+
+启动后通过 `Open` 选择矢量文件：
+
+```bash
+cargo run -p rshper
+```
+
+也可以在启动时直接打开文件：
+
+```bash
+cargo run -p rshper -- /path/to/data.gpkg
+```
+
+界面操作：
+
+- `Open`：打开矢量数据文件。
+- `Layers`：显示已加载图层，点击条目切换显隐。
+- `CRS`：打开 PROJ 坐标系选择器。
+- 鼠标拖拽：平移地图。
+- 鼠标滚轮：以光标位置为中心缩放。
+- `+`、`-`：按固定倍率缩放。
+- `Fit`：适应当前可见图层的范围。
+
+GeoPackage 中的全部图层都会加载，但默认只显示第一个图层，不创建业务图层组。第一次打开文件时，显示 CRS 与第一个图层一致；后续文件沿用当前显示 CRS。
+
+CRS 选择器支持按编码、名称、地区和投影方法搜索，例如：
+
+```text
+EPSG:4547
+Mercator
+China
+```
+
+使用 `Previous` 和 `Next` 翻页，点击结果完成重投影，按 `Esc` 关闭选择器。
+
+## 使用 rshp 组件
+
+`rshp` 提供 `VectorDataset`、`LayerTree`、`MapView` 和 `Viewport` 等公共 API。最小示例：
+
+```rust
+use rshp::{MapView, VectorDataset};
+
+let dataset = VectorDataset::open("data.gpkg")?;
+let mut map_view = MapView::new(dataset);
+let entity = cx.new(|_| map_view);
+```
+
+通过图层树管理数据：
+
+```rust
+let root = map_view.tree().root();
+let group = map_view.add_group(root, "基础图层", cx)?;
+map_view.attach_layer(group, layer_id, cx)?;
+map_view.set_group_visible(group, false, cx)?;
+```
+
+切换显示坐标系：
+
+```rust
+map_view.set_crs("EPSG:3857", cx)?;
+```
+
+更多接口和发布说明见 [rshp/README.md](rshp/README.md)，应用使用说明见 [rshper/README.md](rshper/README.md)。
+
+## 运行组件示例
+
+```bash
+cargo run -p rshp --example viewer
+cargo run -p rshp --example viewer -- rshp/examples/data/demo.geojson
+```
+
+## 开发
 
 该 Workspace 包含两个独立版本、独立测试和独立发布的包：
 
@@ -7,7 +149,7 @@
 
 依赖方向保持为 `rshper → rshp`。公共组件不得依赖应用。GPUI、GDAL、GEOS、PROJ 及相关 Rust crate 的版本统一在根 `Cargo.toml` 的 `[workspace.dependencies]` 中维护。
 
-## 构建与验证
+### 构建与验证
 
 根目录的 `Cargo.lock` 应提交到版本控制，构建和 CI 使用同一份锁文件。`target/` 已加入 `.gitignore`。
 
@@ -33,7 +175,7 @@ cargo run -p rshper -- rshp/examples/data/demo.geojson
 
 涉及 GPUI 或原生库升级时，必须在 Linux 图形环境中增加上述端到端验证。
 
-## 原生依赖
+### 原生依赖
 
 Linux 需要 GDAL、GEOS、PROJ、PROJ 数据库、Clang，以及 GPUI 使用的图形开发库。Ubuntu 可安装：
 
@@ -44,7 +186,7 @@ sudo apt-get install \
   libfontconfig1-dev libfreetype6-dev libxcb1-dev
 ```
 
-## 版本与发布
+### 版本与发布
 
 两个包的版本独立演进，不要求同步。标签格式：
 
@@ -55,6 +197,6 @@ rshper-v0.2.0
 
 发布顺序始终为 `rshp → rshper`。发布 `rshper` 前，其 `rshper/Cargo.toml` 中声明的 `rshp` 版本必须已经发布到 crates.io。
 
-## CI
+### CI
 
 `.github/workflows/ci.yml` 先按变更路径运行对应包测试，再执行完整 Workspace 检查。涉及 Workspace 清单或锁文件变化时，还会在带图形环境的 Linux self-hosted runner 上启动 `rshper` 并打开真实矢量文件。
