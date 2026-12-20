@@ -1,0 +1,18 @@
+{
+  "type": "FeatureCollection",
+  "name": "attributes",
+  "features": [
+    {"type":"Feature","properties":{"name":"Alpha","code":7,"score":3.5,"note":null,"tags":["a","b"]},"geometry":{"type":"Point","coordinates":[120.00,30.00]}},
+    {"type":"Feature","properties":{"name":"Station 2","code":2,"score":2.5,"note":"ok","tags":[1,2]},"geometry":{"type":"Point","coordinates":[120.01,30.01]}},
+    {"type":"Feature","properties":{"name":"Station 3","code":3,"score":3.75,"note":null,"tags":[3,4]},"geometry":{"type":"Point","coordinates":[120.02,30.02]}},
+    {"type":"Feature","properties":{"name":"Station 4","code":4,"score":5.0,"note":"ok","tags":[4,5]},"geometry":{"type":"Point","coordinates":[120.03,30.03]}},
+    {"type":"Feature","properties":{"name":"Station 5","code":5,"score":6.25,"note":"ok","tags":[5,6]},"geometry":{"type":"Point","coordinates":[120.04,30.04]}},
+    {"type":"Feature","properties":{"name":"Station 6","code":6,"score":7.5,"note":null,"tags":[6,7]},"geometry":{"type":"Point","coordinates":[120.05,30.05]}},
+    {"type":"Feature","properties":{"name":"Station 7","code":7,"score":8.75,"note":"ok","tags":[7,8]},"geometry":{"type":"Point","coordinates":[120.06,30.06]}},
+    {"type":"Feature","properties":{"name":"Station 8","code":8,"score":10.0,"note":"ok","tags":[8,9]},"geometry":{"type":"Point","coordinates":[120.07,30.07]}},
+    {"type":"Feature","properties":{"name":"Station 9","code":9,"score":11.25,"note":null,"tags":[9,10]},"geometry":{"type":"Point","coordinates":[120.08,30.08]}},
+    {"type":"Feature","properties":{"name":"Station 10","code":10,"score":12.5,"note":"ok","tags":[10,11]},"geometry":{"type":"Point","coordinates":[120.09,30.09]}},
+    {"type":"Feature","properties":{"name":"Station 11","code":11,"score":13.75,"note":"ok","tags":[11,12]},"geometry":{"type":"Point","coordinates":[120.10,30.10]}},
+    {"type":"Feature","properties":{"name":"Station 12","code":12,"score":15.0,"note":null,"tags":[12,13]},"geometry":{"type":"Point","coordinates":[120.11,30.11]}}
+  ]
+}

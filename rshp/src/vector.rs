@@ -105,11 +105,75 @@ impl MapBounds {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum AttributeValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+}
+
+impl std::fmt::Display for AttributeValue {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Null => formatter.write_str("NULL"),
+            Self::Integer(value) => value.fmt(formatter),
+            Self::Real(value) => value.fmt(formatter),
+            Self::Text(value) => formatter.write_str(value),
+        }
+    }
+}
+
+impl From<Option<gdal::vector::FieldValue>> for AttributeValue {
+    fn from(value: Option<gdal::vector::FieldValue>) -> Self {
+        use gdal::vector::FieldValue;
+
+        match value {
+            None => Self::Null,
+            Some(FieldValue::IntegerValue(value)) => Self::Integer(value.into()),
+            Some(FieldValue::Integer64Value(value)) => Self::Integer(value),
+            Some(FieldValue::RealValue(value)) => Self::Real(value),
+            Some(FieldValue::StringValue(value)) => Self::Text(value),
+            Some(FieldValue::IntegerListValue(values)) => Self::Text(
+                values
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            Some(FieldValue::Integer64ListValue(values)) => Self::Text(
+                values
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            Some(FieldValue::RealListValue(values)) => Self::Text(
+                values
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            Some(FieldValue::StringListValue(values)) => Self::Text(values.join(", ")),
+            Some(FieldValue::DateValue(value)) => Self::Text(value.to_string()),
+            Some(FieldValue::DateTimeValue(value)) => Self::Text(value.to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Attribute {
+    pub name: String,
+    pub value: AttributeValue,
+}
+
 #[derive(Clone, Debug)]
 pub struct Feature {
     pub id: Option<u64>,
     pub geometry: Geometry<f64>,
     pub bounds: MapBounds,
+    pub attributes: Vec<Attribute>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -240,10 +304,18 @@ impl VectorDataset {
                     Some(dataset_bounds) => dataset_bounds.union(bounds),
                     None => dataset_bounds = Some(bounds),
                 }
+                let attributes = feature
+                    .fields()
+                    .map(|(name, value)| Attribute {
+                        name,
+                        value: AttributeValue::from(value),
+                    })
+                    .collect();
                 features.push(Feature {
                     id: feature.fid(),
                     geometry,
                     bounds,
+                    attributes,
                 });
                 feature_count += 1;
             }

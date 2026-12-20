@@ -9,6 +9,7 @@ use rshp::{CrsInfo, LayerId, LayerTree, LoadOptions, MapError, MapView, VectorDa
 use crate::crs::{CrsDatabase, CrsEntry};
 
 const CRS_PAGE_SIZE: usize = 8;
+const ATTRIBUTE_PAGE_SIZE: usize = 10;
 
 pub struct RshperApp {
     map: Entity<MapView>,
@@ -18,6 +19,9 @@ pub struct RshperApp {
     crs_query: String,
     crs_page: usize,
     crs_focus: FocusHandle,
+    selected_layer: Option<LayerId>,
+    attributes_open: bool,
+    attribute_page: usize,
     current_file: Option<PathBuf>,
     error: Option<String>,
 }
@@ -36,6 +40,9 @@ impl RshperApp {
             crs_query: String::new(),
             crs_page: 0,
             crs_focus: cx.focus_handle(),
+            selected_layer: None,
+            attributes_open: false,
+            attribute_page: 0,
             current_file: None,
             error,
         }
@@ -64,6 +71,8 @@ impl RshperApp {
         )?;
         let first_source = dataset.layers[0].source_crs.clone();
         let tree = tree_from_dataset(dataset);
+        self.selected_layer = tree.layers().next().map(|node| node.id);
+        self.attribute_page = 0;
         self.map.update(cx, |map, cx| map.set_tree(tree, cx));
         if self.crs.is_none() {
             self.crs = Some(first_source);
@@ -311,6 +320,212 @@ impl RshperApp {
             )
     }
 
+    fn toggle_attributes(&mut self, cx: &mut Context<Self>) {
+        if self.selected_layer.is_none() {
+            self.selected_layer = self.map.read(cx).tree().layers().next().map(|node| node.id);
+        }
+        self.attributes_open = !self.attributes_open;
+        self.attribute_page = 0;
+        cx.notify();
+    }
+
+    fn select_layer(&mut self, id: LayerId, cx: &mut Context<Self>) {
+        self.selected_layer = Some(id);
+        self.attributes_open = true;
+        self.attribute_page = 0;
+        cx.notify();
+    }
+
+    fn render_attributes(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let selected = self
+            .selected_layer
+            .and_then(|id| self.map.read(cx).tree().layer(id).cloned());
+        let layer_name = selected
+            .as_ref()
+            .map(|layer| layer.name.clone())
+            .unwrap_or_else(|| "No layer selected".into());
+        let fields = selected
+            .as_ref()
+            .and_then(|layer| layer.features.first())
+            .map(|feature| {
+                feature
+                    .attributes
+                    .iter()
+                    .map(|attribute| attribute.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let total = selected
+            .as_ref()
+            .map(|layer| layer.features.len())
+            .unwrap_or(0);
+        let page_count = total.div_ceil(ATTRIBUTE_PAGE_SIZE).max(1);
+        self.attribute_page = self.attribute_page.min(page_count - 1);
+        let page = self.attribute_page;
+        let features = selected
+            .as_ref()
+            .map(|layer| {
+                layer
+                    .features
+                    .iter()
+                    .skip(page * ATTRIBUTE_PAGE_SIZE)
+                    .take(ATTRIBUTE_PAGE_SIZE)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let mut header_cells = Vec::new();
+        for field in &fields {
+            header_cells.push(
+                div()
+                    .w_48()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_1()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(field.clone()),
+            );
+        }
+        let mut rows = Vec::new();
+        for (row_index, feature) in features.into_iter().enumerate() {
+            let feature_index = page * ATTRIBUTE_PAGE_SIZE + row_index;
+            let row_id = feature.id.unwrap_or(feature_index as u64);
+            let mut cells = Vec::new();
+            for (attribute_index, attribute) in feature.attributes.iter().enumerate() {
+                let field = fields
+                    .get(attribute_index)
+                    .cloned()
+                    .unwrap_or_else(|| attribute.name.clone());
+                cells.push(
+                    div()
+                        .debug_selector(|| format!("attribute-cell-{row_id}-{field}"))
+                        .w_48()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .child(attribute.value.to_string()),
+                );
+            }
+            rows.push(
+                div()
+                    .debug_selector(|| format!("attribute-row-{row_id}"))
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(rgb(0xe2e8f0))
+                    .child(
+                        div()
+                            .w_24()
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_1()
+                            .child(row_id.to_string()),
+                    )
+                    .children(cells),
+            );
+        }
+
+        div()
+            .h_72()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(rgb(0x94a3b8))
+            .bg(rgb(0xffffff))
+            .child(
+                div()
+                    .h_10()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(rgb(0xe2e8f0))
+                    .child(format!("Attributes | {layer_name} | {total} features"))
+                    .child(
+                        div()
+                            .id("attributes-close")
+                            .debug_selector(|| "attributes-close".into())
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .hover(|style| style.bg(rgb(0xe2e8f0)))
+                            .child("Hide")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.attributes_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("attributes-table")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_x_scroll()
+                    .child(
+                        div()
+                            .min_w_full()
+                            .flex()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(rgb(0xcbd5e1))
+                            .bg(rgb(0xf8fafc))
+                            .child(
+                                div()
+                                    .w_24()
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_1()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("FID"),
+                            )
+                            .children(header_cells),
+                    )
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .h_8()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .child(
+                        div()
+                            .id("attributes-previous")
+                            .debug_selector(|| "attributes-previous".into())
+                            .px_2()
+                            .rounded_md()
+                            .hover(|style| style.bg(rgb(0xe2e8f0)))
+                            .child("Previous")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.attribute_page = this.attribute_page.saturating_sub(1);
+                                cx.notify();
+                            })),
+                    )
+                    .child(format!("Page {} / {}", page + 1, page_count))
+                    .child(
+                        div()
+                            .id("attributes-next")
+                            .debug_selector(|| "attributes-next".into())
+                            .px_2()
+                            .rounded_md()
+                            .hover(|style| style.bg(rgb(0xe2e8f0)))
+                            .child("Next")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.attribute_page = (this.attribute_page + 1).min(page_count - 1);
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
     fn toggle_layer(&mut self, id: LayerId, visible: bool, cx: &mut Context<Self>) {
         let result = self
             .map
@@ -350,6 +565,11 @@ impl Render for RshperApp {
         } else {
             None
         };
+        let attributes = if self.attributes_open {
+            Some(self.render_attributes(cx))
+        } else {
+            None
+        };
 
         div()
             .flex()
@@ -371,6 +591,9 @@ impl Render for RshperApp {
                     .bg(rgb(0xffffff))
                     .child(menu_button("Open", cx, |this, cx| this.prompt_open(cx)))
                     .child(menu_button("Quit", cx, |_, cx| cx.quit()))
+                    .child(menu_button("Attributes", cx, |this, cx| {
+                        this.toggle_attributes(cx)
+                    }))
                     .child(menu_button("CRS", cx, |this, cx| this.open_crs_picker(cx)))
                     .child(
                         div()
@@ -410,26 +633,45 @@ impl Render for RshperApp {
                             )
                             .child(div().flex().flex_col().p_2().gap_1().children(
                                 layers.into_iter().map(|(id, name, visible)| {
+                                    let selected = self.selected_layer == Some(id);
                                     div()
                                         .id(("layer", id.0))
-                                        .debug_selector(|| format!("layer-{}", id.0))
                                         .flex()
                                         .items_center()
                                         .gap_2()
                                         .px_2()
                                         .py_1()
                                         .rounded_md()
-                                        .hover(|style| style.bg(rgb(0xe2e8f0)))
-                                        .child(if visible { "[x]" } else { "[ ]" })
-                                        .child(name)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_layer(id, !visible, cx);
-                                        }))
+                                        .bg(if selected {
+                                            rgb(0xdbeafe)
+                                        } else {
+                                            rgb(0xffffff)
+                                        })
+                                        .child(
+                                            div()
+                                                .id(("visibility", id.0))
+                                                .debug_selector(|| format!("layer-{}", id.0))
+                                                .child(if visible { "[x]" } else { "[ ]" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_layer(id, !visible, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("layer-name", id.0))
+                                                .debug_selector(|| format!("layer-select-{}", id.0))
+                                                .flex_1()
+                                                .child(name)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_layer(id, cx);
+                                                })),
+                                        )
                                 }),
                             )),
                     )
                     .child(div().flex_1().min_w_0().child(self.map.clone())),
             )
+            .children(attributes)
             .child(
                 div()
                     .h_6()
@@ -579,5 +821,46 @@ mod tests {
             }),
             "EPSG:3857"
         );
+    }
+
+    #[gpui::test]
+    fn attribute_table_controls(cx: &mut TestAppContext) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../rshp/examples/data/attributes.geojson");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut app = RshperApp::new(cx);
+            app.open_and_report(path, cx);
+            app
+        });
+
+        let menu = cx.debug_bounds("menu-Attributes").expect("attributes menu");
+        cx.simulate_click(menu.center(), Default::default());
+        assert!(cx.read(|cx| view.read(cx).attributes_open));
+        assert!(cx.debug_bounds("attribute-cell-0-name").is_some());
+        assert!(cx.debug_bounds("attribute-cell-0-note").is_some());
+
+        let next = cx.debug_bounds("attributes-next").expect("next attributes");
+        cx.simulate_click(next.center(), Default::default());
+        assert_eq!(cx.read(|cx| view.read(cx).attribute_page), 1);
+        assert!(cx.debug_bounds("attribute-cell-11-name").is_some());
+
+        let previous = cx
+            .debug_bounds("attributes-previous")
+            .expect("previous attributes");
+        cx.simulate_click(previous.center(), Default::default());
+        assert_eq!(cx.read(|cx| view.read(cx).attribute_page), 0);
+
+        let close = cx
+            .debug_bounds("attributes-close")
+            .expect("close attributes");
+        cx.simulate_click(close.center(), Default::default());
+        assert!(!cx.read(|cx| view.read(cx).attributes_open));
+        cx.simulate_click(menu.center(), Default::default());
+        assert!(cx.read(|cx| view.read(cx).attributes_open));
+
+        let layer = cx.debug_bounds("layer-select-1").expect("select layer");
+        cx.simulate_click(layer.center(), Default::default());
+        assert!(cx.read(|cx| view.read(cx).attributes_open));
+        assert_eq!(cx.read(|cx| view.read(cx).selected_layer).unwrap().0, 1);
     }
 }

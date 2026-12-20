@@ -9,7 +9,7 @@ pub use layer_tree::{
 };
 pub use map_view::{MapStyle, MapView};
 pub use vector::{
-    CrsInfo, Feature, LoadOptions, MapBounds, MapError, VectorDataset, VectorLayer,
-    crs_display_label,
+    Attribute, AttributeValue, CrsInfo, Feature, LoadOptions, MapBounds, MapError, VectorDataset,
+    VectorLayer, crs_display_label,
 };
 pub use viewport::Viewport;
