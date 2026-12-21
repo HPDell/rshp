@@ -17,6 +17,10 @@ const PALETTE: [u32; 6] = [0x2563eb, 0xdc2626, 0x059669, 0x9333ea, 0xd97706, 0x0
 #[derive(Clone, Copy, Debug)]
 pub struct MapStyle {
     pub background: Hsla,
+    pub control_background: Hsla,
+    pub control_border: Hsla,
+    pub control_hover: Hsla,
+    pub control_text: Hsla,
     pub line_width: f32,
     pub point_radius: f32,
     pub polygon_opacity: f32,
@@ -26,7 +30,11 @@ pub struct MapStyle {
 impl Default for MapStyle {
     fn default() -> Self {
         Self {
-            background: rgb(0xf8fafc).into(),
+            background: rgb(0xfafafa).into(),
+            control_background: rgb(0xfafafa).into(),
+            control_border: rgb(0xc9c9ca).into(),
+            control_hover: rgb(0xdfdfe0).into(),
+            control_text: rgb(0x242529).into(),
             line_width: 1.5,
             point_radius: 4.0,
             polygon_opacity: 0.4,
@@ -308,7 +316,7 @@ impl Render for MapView {
             .flex_col()
             .size_full()
             .bg(style.background)
-            .text_color(rgb(0x172033))
+            .text_color(style.control_text)
             .child(
                 div()
                     .relative()
@@ -373,9 +381,9 @@ impl Render for MapView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(button("+", cx, |this, cx| this.zoom_by(1.25, cx)))
-                            .child(button("-", cx, |this, cx| this.zoom_by(0.8, cx)))
-                            .child(button("Fit", cx, |this, cx| this.fit(cx))),
+                            .child(button("+", cx, |this, cx| this.zoom_by(1.25, cx), style))
+                            .child(button("-", cx, |this, cx| this.zoom_by(0.8, cx), style))
+                            .child(button("Fit", cx, |this, cx| this.fit(cx), style)),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -419,22 +427,24 @@ fn button(
     label: &'static str,
     cx: &mut Context<MapView>,
     on_click: impl Fn(&mut MapView, &mut Context<MapView>) + 'static,
+    style: MapStyle,
 ) -> impl IntoElement {
     div()
         .id(label)
         .debug_selector(|| label.to_string())
-        .w_10()
-        .h_8()
+        .w_8()
+        .h_7()
         .flex()
         .items_center()
         .justify_center()
         .rounded_md()
         .border_1()
-        .border_color(rgb(0xcbd5e1))
-        .bg(rgb(0xffffff))
+        .border_color(style.control_border)
+        .bg(style.control_background)
         .shadow_md()
-        .text_sm()
-        .hover(|style| style.bg(rgb(0xe2e8f0)))
+        .text_xs()
+        .text_color(style.control_text)
+        .hover(|element| element.bg(style.control_hover))
         .child(label)
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
 }

@@ -5,7 +5,7 @@ use std::{
 
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Render,
-    SharedString, Window, div, prelude::*, px, rgb,
+    SharedString, Window, div, prelude::*, px,
 };
 use rshp::{
     CrsInfo, GroupId, LayerId, LayerTree, LayerTreeNode, LoadOptions, MapError, MapView,
@@ -15,6 +15,7 @@ use rshp::{
 use crate::{
     crs::{CrsDatabase, CrsEntry},
     symbology::SymbologyEditor,
+    theme::*,
 };
 
 const CRS_PAGE_SIZE: usize = 8;
@@ -44,8 +45,14 @@ impl RshperApp {
             Ok(database) => (database, None),
             Err(error) => (CrsDatabase::default(), Some(error.to_string())),
         };
+        let map = cx.new(|_| MapView::from_tree(LayerTree::new("No file")));
+        map.update(cx, |map, cx| {
+            let mut style = map.style();
+            style.background = EDITOR.into();
+            map.set_style(style, cx);
+        });
         Self {
-            map: cx.new(|_| MapView::from_tree(LayerTree::new("No file"))),
+            map,
             crs: None,
             crs_database,
             crs_picker_open: false,
@@ -234,11 +241,11 @@ impl RshperApp {
                     .flex()
                     .flex_col()
                     .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .hover(|style| style.bg(rgb(0xe2e8f0)))
+                    .py_0()
+                    .rounded_sm()
+                    .hover(|style| style.bg(HOVER))
                     .child(title)
-                    .child(div().text_xs().text_color(rgb(0x64748b)).child(subtitle))
+                    .child(div().text_xs().text_color(MUTED).child(subtitle))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_crs(entry.clone(), cx);
                     })),
@@ -254,30 +261,30 @@ impl RshperApp {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
+            .gap_1()
+            .p_2()
             .border_b_1()
-            .border_color(rgb(0x94a3b8))
-            .bg(rgb(0xf8fafc))
+            .border_color(BORDER)
+            .bg(PANEL)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .child(
                         div()
                             .debug_selector(|| "crs-search".into())
                             .flex_1()
                             .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .py_0()
+                            .rounded_sm()
                             .border_1()
-                            .border_color(rgb(0x3b82f6))
-                            .bg(rgb(0xffffff))
+                            .border_color(ACCENT)
+                            .bg(TOOLBAR)
                             .text_color(if self.crs_query.is_empty() {
-                                rgb(0x94a3b8)
+                                PLACEHOLDER
                             } else {
-                                rgb(0x172033)
+                                TEXT
                             })
                             .child(query),
                     )
@@ -290,9 +297,9 @@ impl RshperApp {
                         div()
                             .id("crs-close")
                             .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .hover(|style| style.bg(rgb(0xe2e8f0)))
+                            .py_0()
+                            .rounded_sm()
+                            .hover(|style| style.bg(HOVER))
                             .child("Close")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.crs_picker_open = false;
@@ -311,9 +318,9 @@ impl RshperApp {
                             .id("crs-previous")
                             .debug_selector(|| "crs-previous".into())
                             .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .hover(|style| style.bg(rgb(0xe2e8f0)))
+                            .py_0()
+                            .rounded_sm()
+                            .hover(|style| style.bg(HOVER))
                             .child("Previous")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.crs_page = this.crs_page.saturating_sub(1);
@@ -326,9 +333,9 @@ impl RshperApp {
                             .id("crs-next")
                             .debug_selector(|| "crs-next".into())
                             .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .hover(|style| style.bg(rgb(0xe2e8f0)))
+                            .py_0()
+                            .rounded_sm()
+                            .hover(|style| style.bg(HOVER))
                             .child("Next")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.crs_page = (this.crs_page + 1).min(page_count - 1);
@@ -374,24 +381,24 @@ impl RshperApp {
             .collect::<Vec<_>>();
 
         div()
-            .w_64()
+            .w_56()
             .h_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
             .border_r_1()
-            .border_color(rgb(0xcbd5e1))
-            .bg(rgb(0xffffff))
+            .border_color(BORDER)
+            .bg(TOOLBAR)
             .child(
                 div()
-                    .h_10()
+                    .h_8()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_3()
+                    .px_2()
                     .border_b_1()
-                    .border_color(rgb(0xe2e8f0))
+                    .border_color(BORDER_VARIANT)
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -402,7 +409,7 @@ impl RshperApp {
                             .id("layers-close")
                             .debug_selector(|| "layers-close".into())
                             .text_xs()
-                            .text_color(rgb(0x64748b))
+                            .text_color(MUTED)
                             .child("Hide")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_layers_panel(cx);
@@ -455,14 +462,14 @@ impl RshperApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1()
                             .pl(px(8.0 + depth as f32 * 16.0))
-                            .py_1()
+                            .py_0()
                             .child(
                                 div()
                                     .id(SharedString::from(format!("group-toggle-{}", id.0)))
                                     .debug_selector(|| format!("group-toggle-{}", id.0))
-                                    .w_4()
+                                    .w_3()
                                     .child(if collapsed { "+" } else { "-" })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.toggle_group_collapsed(id, cx);
@@ -492,15 +499,11 @@ impl RshperApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .pl(px(8.0 + depth as f32 * 16.0))
-                    .py_1()
-                    .rounded_md()
-                    .bg(if selected {
-                        rgb(0xdbeafe)
-                    } else {
-                        rgb(0xffffff)
-                    })
+                    .py_0()
+                    .rounded_sm()
+                    .bg(if selected { INFO_BACKGROUND } else { TOOLBAR })
                     .child(checkbox(
                         parent_visible && visible,
                         format!("layer-{}", id.0),
@@ -585,7 +588,7 @@ impl RshperApp {
                     .w_48()
                     .flex_shrink_0()
                     .px_2()
-                    .py_1()
+                    .py_0()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(field.clone()),
             );
@@ -606,7 +609,7 @@ impl RshperApp {
                         .w_48()
                         .flex_shrink_0()
                         .px_2()
-                        .py_1()
+                        .py_0()
                         .child(attribute.value.to_string()),
                 );
             }
@@ -616,13 +619,13 @@ impl RshperApp {
                     .flex()
                     .items_center()
                     .border_b_1()
-                    .border_color(rgb(0xe2e8f0))
+                    .border_color(BORDER_VARIANT)
                     .child(
                         div()
                             .w_24()
                             .flex_shrink_0()
                             .px_2()
-                            .py_1()
+                            .py_0()
                             .child(row_id.to_string()),
                     )
                     .children(cells),
@@ -630,33 +633,33 @@ impl RshperApp {
         }
 
         div()
-            .h_96()
+            .h_80()
             .w_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
             .border_t_1()
-            .border_color(rgb(0x94a3b8))
-            .bg(rgb(0xffffff))
+            .border_color(BORDER)
+            .bg(TOOLBAR)
             .child(
                 div()
-                    .h_10()
+                    .h_8()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_3()
+                    .px_2()
                     .border_b_1()
-                    .border_color(rgb(0xe2e8f0))
+                    .border_color(BORDER_VARIANT)
                     .child(format!("Attributes | {layer_name} | {total} features"))
                     .child(
                         div()
                             .id("attributes-close")
                             .debug_selector(|| "attributes-close".into())
                             .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .hover(|style| style.bg(rgb(0xe2e8f0)))
+                            .py_0()
+                            .rounded_sm()
+                            .hover(|style| style.bg(HOVER))
                             .child("Hide")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.attributes_open = false;
@@ -676,14 +679,14 @@ impl RshperApp {
                             .flex()
                             .items_center()
                             .border_b_1()
-                            .border_color(rgb(0xcbd5e1))
-                            .bg(rgb(0xf8fafc))
+                            .border_color(BORDER)
+                            .bg(PANEL)
                             .child(
                                 div()
                                     .w_24()
                                     .flex_shrink_0()
                                     .px_2()
-                                    .py_1()
+                                    .py_0()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child("FID"),
                             )
@@ -693,19 +696,19 @@ impl RshperApp {
             )
             .child(
                 div()
-                    .h_8()
+                    .h_6()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_3()
+                    .px_2()
                     .child(
                         div()
                             .id("attributes-previous")
                             .debug_selector(|| "attributes-previous".into())
                             .px_2()
-                            .rounded_md()
-                            .hover(|style| style.bg(rgb(0xe2e8f0)))
+                            .rounded_sm()
+                            .hover(|style| style.bg(HOVER))
                             .child("Previous")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.attribute_page = this.attribute_page.saturating_sub(1);
@@ -718,8 +721,8 @@ impl RshperApp {
                             .id("attributes-next")
                             .debug_selector(|| "attributes-next".into())
                             .px_2()
-                            .rounded_md()
-                            .hover(|style| style.bg(rgb(0xe2e8f0)))
+                            .rounded_sm()
+                            .hover(|style| style.bg(HOVER))
                             .child("Next")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.attribute_page = (this.attribute_page + 1).min(page_count - 1);
@@ -781,20 +784,20 @@ impl Render for RshperApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0xf1f5f9))
-            .text_color(rgb(0x172033))
+            .bg(BACKGROUND)
+            .text_color(TEXT)
             .child(
                 div()
-                    .h_10()
+                    .h_8()
                     .w_full()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_3()
+                    .gap_1()
+                    .px_2()
                     .border_b_1()
-                    .border_color(rgb(0xcbd5e1))
-                    .bg(rgb(0xffffff))
+                    .border_color(BORDER)
+                    .bg(TOOLBAR)
                     .child(menu_button("Open", cx, |this, cx| this.prompt_open(cx)))
                     .child(menu_button("Quit", cx, |_, cx| cx.quit()))
                     .child(menu_button("Layers", cx, |this, cx| {
@@ -810,20 +813,20 @@ impl Render for RshperApp {
                     .child(
                         div()
                             .pl_2()
-                            .text_sm()
+                            .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(crs_label),
                     ),
             )
             .children(crs_picker)
-            .children(symbology_editor)
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .children(layers_panel)
-                    .child(div().flex_1().min_w_0().child(self.map.clone())),
+                    .child(div().flex_1().min_w_0().child(self.map.clone()))
+                    .children(symbology_editor),
             )
             .children(attributes)
             .child(
@@ -832,12 +835,12 @@ impl Render for RshperApp {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .px_3()
+                    .px_2()
                     .text_xs()
-                    .text_color(rgb(0x64748b))
+                    .text_color(MUTED)
                     .border_t_1()
-                    .border_color(rgb(0xcbd5e1))
-                    .bg(rgb(0xffffff))
+                    .border_color(BORDER)
+                    .bg(TOOLBAR)
                     .child(status),
             )
     }
@@ -850,22 +853,18 @@ where
     div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(|| selector)
-        .w_4()
-        .h_4()
+        .w_3()
+        .h_3()
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
         .rounded_sm()
         .border_1()
-        .border_color(rgb(0x64748b))
-        .bg(if checked {
-            rgb(0x2563eb)
-        } else {
-            rgb(0xffffff)
-        })
+        .border_color(MUTED)
+        .bg(if checked { ACCENT } else { TOOLBAR })
         .text_xs()
-        .text_color(rgb(0xffffff))
+        .text_color(TOOLBAR)
         .child(if checked { "✓" } else { "" })
         .on_click(on_click)
 }
@@ -882,10 +881,10 @@ where
         .id(SharedString::from(format!("menu-{label}")))
         .debug_selector(|| format!("menu-{label}"))
         .px_2()
-        .py_1()
-        .rounded_md()
-        .text_sm()
-        .hover(|style| style.bg(rgb(0xe2e8f0)))
+        .py_0()
+        .rounded_sm()
+        .text_xs()
+        .hover(|style| style.bg(HOVER))
         .child(label)
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
 }
@@ -1064,11 +1063,29 @@ mod tests {
         cx.simulate_click(menu.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).symbology_editor.open));
 
+        let enable_pattern = cx.debug_bounds("enable-Pattern").expect("pattern checkbox");
+        cx.simulate_click(enable_pattern.center(), Default::default());
+        assert!(!cx.read(|cx| {
+            view.read(cx)
+                .symbology_editor
+                .enabled
+                .contains(&crate::symbology::SymbologyTab::Pattern)
+        }));
+        cx.simulate_click(enable_pattern.center(), Default::default());
+        assert!(cx.read(|cx| {
+            view.read(cx)
+                .symbology_editor
+                .enabled
+                .contains(&crate::symbology::SymbologyTab::Pattern)
+        }));
+
         let continuous = cx
-            .debug_bounds("mapping-Continuous")
+            .debug_bounds("Fill-mapping-Continuous")
             .expect("continuous mapping");
         cx.simulate_click(continuous.center(), Default::default());
-        let code = cx.debug_bounds("attribute-code").expect("code attribute");
+        let code = cx
+            .debug_bounds("Fill-attribute-code")
+            .expect("code attribute");
         cx.simulate_click(code.center(), Default::default());
         assert!(cx.read(|cx| {
             let style = view
@@ -1083,10 +1100,10 @@ mod tests {
             )
         }));
 
-        let size = cx.debug_bounds("tab-Size").expect("size tab");
+        let size = cx.debug_bounds("section-Size").expect("size tab");
         cx.simulate_click(size.center(), Default::default());
         let classified = cx
-            .debug_bounds("mapping-Classified")
+            .debug_bounds("Size-mapping-Classified")
             .expect("classified mapping");
         cx.simulate_click(classified.center(), Default::default());
         assert!(cx.read(|cx| {
@@ -1102,7 +1119,7 @@ mod tests {
             )
         }));
 
-        let shape_tab = cx.debug_bounds("tab-Shape/Lty").expect("shape tab");
+        let shape_tab = cx.debug_bounds("section-Shape/Lty").expect("shape tab");
         cx.simulate_click(shape_tab.center(), Default::default());
         let square = cx.debug_bounds("shape-Square").expect("square shape");
         cx.simulate_click(square.center(), Default::default());

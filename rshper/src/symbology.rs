@@ -1,4 +1,6 @@
-use gpui::{AnyElement, Context, PathPromptOptions, SharedString, Window, div, prelude::*, rgb};
+use std::collections::BTreeSet;
+
+use gpui::{AnyElement, Context, PathPromptOptions, SharedString, Window, div, prelude::*};
 use rshp::{
     AttributeValue, Feature, LayerId, VectorLayer,
     symbology::{
@@ -7,9 +9,9 @@ use rshp::{
     },
 };
 
-use crate::app::RshperApp;
+use crate::{app::RshperApp, theme::*};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum SymbologyTab {
     Fill,
     Color,
@@ -46,6 +48,8 @@ pub struct SymbologyEditor {
     pub tab: SymbologyTab,
     pub method: MappingMethod,
     pub attribute: Option<String>,
+    pub enabled: BTreeSet<SymbologyTab>,
+    pub collapsed: BTreeSet<SymbologyTab>,
 }
 
 impl Default for SymbologyEditor {
@@ -55,6 +59,15 @@ impl Default for SymbologyEditor {
             tab: SymbologyTab::Fill,
             method: MappingMethod::Constant,
             attribute: None,
+            enabled: SymbologyTab::ALL.into_iter().collect(),
+            collapsed: [
+                SymbologyTab::Size,
+                SymbologyTab::Shape,
+                SymbologyTab::Alpha,
+                SymbologyTab::Pattern,
+            ]
+            .into_iter()
+            .collect(),
         }
     }
 }
@@ -91,125 +104,45 @@ impl RshperApp {
                 .map(|layer| (id, layer))
         }) else {
             return div()
-                .p_3()
+                .p_2()
                 .child("Select a layer to edit symbology")
                 .into_any();
         };
-        let fields = attributes(&layer);
-        let method = self.symbology_editor.method;
-        let tab = self.symbology_editor.tab;
-        let mut content = Vec::new();
-        content.push(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(section_label("Mapping"))
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .children(MappingMethod::ALL.map(|mapping| {
-                            editor_button(
-                                mapping.label(),
-                                &format!("mapping-{}", mapping.label()),
-                                mapping == method,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.symbology_editor.method = mapping;
-                                    this.apply_symbology_mapping(cx);
-                                }),
-                            )
-                        })),
-                )
-                .child(section_label("Attribute"))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(fields.into_iter().map(|field| {
-                            let selected =
-                                self.symbology_editor.attribute.as_deref() == Some(field.as_str());
-                            let selector = format!("attribute-{field}");
-                            let label = field.clone();
-                            editor_button(
-                                &label,
-                                &selector,
-                                selected,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.symbology_editor.attribute = Some(field.clone());
-                                    this.apply_symbology_mapping(cx);
-                                }),
-                            )
-                        })),
-                )
-                .into_any(),
-        );
-
-        match tab {
-            SymbologyTab::Fill | SymbologyTab::Color => {
-                content.push(self.render_color_controls(id, tab, cx));
-            }
-            SymbologyTab::Size => content.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(number_row("Point size", NumberTarget::PointSize, cx))
-                    .child(number_row("Line lwd", NumberTarget::LineWidth, cx))
-                    .child(number_row("Polygon lwd", NumberTarget::PolygonWidth, cx))
-                    .into_any(),
-            ),
-            SymbologyTab::Shape => {
-                content.push(self.render_shape_controls(cx));
-            }
-            SymbologyTab::Alpha => content.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(number_row("Fill alpha", NumberTarget::FillAlpha, cx))
-                    .child(number_row("Color alpha", NumberTarget::ColorAlpha, cx))
-                    .into_any(),
-            ),
-            SymbologyTab::Pattern => {
-                content.push(self.render_color_controls(id, tab, cx));
-                content.push(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(number_row("Pattern size", NumberTarget::PatternSize, cx))
-                        .child(number_row(
-                            "Pattern density",
-                            NumberTarget::PatternDensity,
-                            cx,
-                        ))
-                        .into_any(),
-                );
-            }
-        }
+        let enabled = self.symbology_editor.enabled.clone();
+        let sections = SymbologyTab::ALL
+            .into_iter()
+            .filter(|tab| enabled.contains(tab))
+            .map(|tab| self.render_symbology_section(id, &layer, tab, cx))
+            .collect::<Vec<_>>();
 
         div()
-            .w_full()
+            .id("symbology-panel")
+            .w_80()
+            .h_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_3()
-            .border_b_1()
-            .border_color(rgb(0x94a3b8))
-            .bg(rgb(0xf8fafc))
+            .border_l_1()
+            .border_color(BORDER)
+            .bg(PANEL)
             .child(
                 div()
+                    .h_8()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .px_1()
+                    .border_b_1()
+                    .border_color(BORDER_VARIANT)
+                    .text_sm()
                     .child(format!("Symbology | {}", layer.name))
                     .child(
                         div()
                             .id("symbology-close")
                             .debug_selector(|| "symbology-close".into())
+                            .text_xs()
+                            .text_color(MUTED)
                             .child("Hide")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.symbology_editor.open = false;
@@ -219,22 +152,171 @@ impl RshperApp {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_wrap()
                     .gap_1()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(BORDER_VARIANT)
                     .children(SymbologyTab::ALL.map(|tab| {
-                        editor_button(
-                            tab.label(),
-                            &format!("tab-{}", tab.label()),
-                            tab == self.symbology_editor.tab,
+                        let checked = self.symbology_editor.enabled.contains(&tab);
+                        parameter_checkbox(
+                            tab,
+                            checked,
                             cx.listener(move |this, _, _, cx| {
-                                this.symbology_editor.tab = tab;
+                                if checked {
+                                    this.symbology_editor.enabled.remove(&tab);
+                                } else {
+                                    this.symbology_editor.enabled.insert(tab);
+                                }
                                 cx.notify();
                             }),
                         )
                     })),
             )
+            .child(
+                div()
+                    .id("symbology-sections")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(sections),
+            )
+            .into_any()
+    }
+
+    fn render_symbology_section(
+        &mut self,
+        id: LayerId,
+        layer: &VectorLayer,
+        tab: SymbologyTab,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.symbology_editor.collapsed.contains(&tab);
+        let content = if collapsed {
+            None
+        } else {
+            Some(self.render_mapping_controls(id, layer, tab, cx))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(BORDER_VARIANT)
+            .child(
+                div()
+                    .id(SharedString::from(format!("section-{}", tab.label())))
+                    .debug_selector(|| format!("section-{}", tab.label()))
+                    .h_7()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .hover(|style| style.bg(HOVER))
+                    .child(if collapsed { "+" } else { "-" })
+                    .child(tab.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.symbology_editor.tab = tab;
+                        if collapsed {
+                            this.symbology_editor.collapsed.remove(&tab);
+                        } else {
+                            this.symbology_editor.collapsed.insert(tab);
+                        }
+                        cx.notify();
+                    })),
+            )
             .children(content)
+            .into_any()
+    }
+
+    fn render_mapping_controls(
+        &mut self,
+        id: LayerId,
+        layer: &VectorLayer,
+        tab: SymbologyTab,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let fields = attributes(layer);
+        let method = self.symbology_editor.method;
+        let mapping = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(MappingMethod::ALL.map(|mapping| {
+                editor_button(
+                    mapping.label(),
+                    &format!("{}-mapping-{}", tab.label(), mapping.label()),
+                    mapping == method,
+                    cx.listener(move |this, _, _, cx| {
+                        this.symbology_editor.tab = tab;
+                        this.symbology_editor.method = mapping;
+                        this.apply_symbology_mapping(cx);
+                    }),
+                )
+            }));
+        let attributes = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .children(fields.into_iter().map(|field| {
+                let selected = self.symbology_editor.attribute.as_deref() == Some(field.as_str());
+                let selector = format!("{}-attribute-{field}", tab.label());
+                let label = field.clone();
+                editor_button(
+                    &label,
+                    &selector,
+                    selected,
+                    cx.listener(move |this, _, _, cx| {
+                        this.symbology_editor.tab = tab;
+                        this.symbology_editor.attribute = Some(field.clone());
+                        this.apply_symbology_mapping(cx);
+                    }),
+                )
+            }));
+        let controls = match tab {
+            SymbologyTab::Fill | SymbologyTab::Color => self.render_color_controls(id, tab, cx),
+            SymbologyTab::Size => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(number_row("Point size", NumberTarget::PointSize, cx))
+                .child(number_row("Line lwd", NumberTarget::LineWidth, cx))
+                .child(number_row("Polygon lwd", NumberTarget::PolygonWidth, cx))
+                .into_any(),
+            SymbologyTab::Shape => self.render_shape_controls(cx),
+            SymbologyTab::Alpha => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(number_row("Fill alpha", NumberTarget::FillAlpha, cx))
+                .child(number_row("Color alpha", NumberTarget::ColorAlpha, cx))
+                .into_any(),
+            SymbologyTab::Pattern => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(self.render_color_controls(id, tab, cx))
+                .child(number_row("Pattern size", NumberTarget::PatternSize, cx))
+                .child(number_row(
+                    "Pattern density",
+                    NumberTarget::PatternDensity,
+                    cx,
+                ))
+                .into_any(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_1()
+            .pb_2()
+            .child(mapping)
+            .child(attributes)
+            .child(controls)
             .into_any()
     }
 
@@ -247,7 +329,7 @@ impl RshperApp {
         div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_1()
             .child(section_label("Palette"))
             .children(PALETTE.map(|color| {
                 div()
@@ -257,7 +339,7 @@ impl RshperApp {
                     .h_6()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(0x64748b))
+                    .border_color(MUTED)
                     .bg(color.gpui(1.0))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.update_symbology(
@@ -331,10 +413,10 @@ impl RshperApp {
                     div()
                         .id("custom-image")
                         .debug_selector(|| "custom-image".into())
-                        .px_2()
+                        .px_1()
                         .rounded_md()
                         .border_1()
-                        .border_color(rgb(0xcbd5e1))
+                        .border_color(BORDER)
                         .child("Image...")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.prompt_symbol_image(cx);
@@ -430,7 +512,7 @@ impl RshperApp {
                 }))
                 .into_any(),
         );
-        div().flex().flex_col().gap_2().children(groups).into_any()
+        div().flex().flex_col().gap_1().children(groups).into_any()
     }
 
     fn apply_symbology_mapping(&mut self, cx: &mut Context<Self>) {
@@ -624,14 +706,14 @@ fn number_row(
     div()
         .flex()
         .items_center()
-        .gap_2()
-        .child(div().w_32().child(label))
+        .gap_1()
+        .child(div().w_24().child(label))
         .child(
             div()
                 .id(SharedString::from(format!("{label}-minus")))
-                .px_2()
+                .px_1()
                 .border_1()
-                .border_color(rgb(0xcbd5e1))
+                .border_color(BORDER)
                 .child("-")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.adjust_number(target, -0.1, cx);
@@ -640,14 +722,46 @@ fn number_row(
         .child(
             div()
                 .id(SharedString::from(format!("{label}-plus")))
-                .px_2()
+                .px_1()
                 .border_1()
-                .border_color(rgb(0xcbd5e1))
+                .border_color(BORDER)
                 .child("+")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.adjust_number(target, 0.1, cx);
                 })),
         )
+        .into_any()
+}
+
+fn parameter_checkbox(
+    tab: SymbologyTab,
+    checked: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("enable-{}", tab.label())))
+        .debug_selector(|| format!("enable-{}", tab.label()))
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_1()
+        .text_xs()
+        .child(
+            div()
+                .w_3()
+                .h_3()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_sm()
+                .border_1()
+                .border_color(if checked { ACCENT } else { MUTED })
+                .bg(if checked { ACCENT } else { TOOLBAR })
+                .text_color(TOOLBAR)
+                .child(if checked { "✓" } else { "" }),
+        )
+        .child(tab.label())
+        .on_click(on_click)
         .into_any()
 }
 
@@ -660,16 +774,13 @@ fn editor_button(
     div()
         .id(SharedString::from(selector.to_string()))
         .debug_selector(|| selector.to_string())
-        .px_2()
-        .py_1()
-        .rounded_md()
+        .px_1()
+        .py_0()
+        .rounded_sm()
+        .text_xs()
         .border_1()
-        .border_color(rgb(0xcbd5e1))
-        .bg(if selected {
-            rgb(0xdbeafe)
-        } else {
-            rgb(0xffffff)
-        })
+        .border_color(BORDER)
+        .bg(if selected { SELECTED } else { TOOLBAR })
         .child(label.to_string())
         .on_click(on_click)
         .into_any()
@@ -679,7 +790,7 @@ fn section_label(label: &'static str) -> AnyElement {
     div()
         .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(rgb(0x64748b))
+        .text_color(MUTED)
         .child(label)
         .into_any()
 }
