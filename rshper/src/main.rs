@@ -6,7 +6,10 @@ mod theme;
 use std::path::PathBuf;
 
 use app::RshperApp;
-use gpui::{App, Application, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Application, Bounds, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions,
+    prelude::*, px, size,
+};
 
 fn main() {
     let initial_path = std::env::args_os().nth(1).map(PathBuf::from);
@@ -15,6 +18,16 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("rshper".into()),
+                    ..TitlebarOptions::default()
+                }),
+                window_decorations: Some(WindowDecorations::Server),
+                is_movable: true,
+                is_resizable: true,
+                is_minimizable: true,
+                window_min_size: Some(size(px(720.0), px(480.0))),
+                app_id: Some("rshper".into()),
                 ..WindowOptions::default()
             },
             move |window, cx| {

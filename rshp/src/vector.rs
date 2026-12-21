@@ -270,8 +270,15 @@ impl VectorDataset {
             let mut source_layer = dataset.layer(layer_index)?;
             let name = source_layer.name();
             let source_crs = layer_crs(&source_layer, options.source_crs.as_deref())?;
-            let transformer =
-                Proj::new_known_crs(&source_crs.definition, &options.target_crs, None)?;
+            let transformer = if source_crs.definition == options.target_crs {
+                None
+            } else {
+                Some(Proj::new_known_crs(
+                    &source_crs.definition,
+                    &options.target_crs,
+                    None,
+                )?)
+            };
             let mut features = Vec::new();
 
             for feature in source_layer.features() {
@@ -296,7 +303,9 @@ impl VectorDataset {
                     });
                 };
                 let mut geometry = Geometry::try_from(&geos_geometry)?;
-                transform_geometry(&mut geometry, &transformer)?;
+                if let Some(transformer) = &transformer {
+                    transform_geometry(&mut geometry, transformer)?;
+                }
                 let Some(bounds) = MapBounds::from_geometry(&geometry) else {
                     continue;
                 };

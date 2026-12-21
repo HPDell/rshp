@@ -257,14 +257,16 @@ impl RshperApp {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.handle_crs_key(event, cx);
             }))
-            .w_full()
+            .w(px(640.0))
             .flex_shrink_0()
             .flex()
             .flex_col()
             .gap_1()
             .p_2()
-            .border_b_1()
+            .rounded_md()
+            .border_1()
             .border_color(BORDER)
+            .shadow_lg()
             .bg(PANEL)
             .child(
                 div()
@@ -760,7 +762,16 @@ impl Render for RshperApp {
             self.crs_focus.focus(window);
         }
         let crs_picker = if self.crs_picker_open {
-            Some(self.render_crs_picker(cx))
+            Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_start()
+                    .justify_center()
+                    .pt_16()
+                    .child(self.render_crs_picker(cx)),
+            )
         } else {
             None
         };
@@ -781,6 +792,7 @@ impl Render for RshperApp {
         };
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -818,7 +830,6 @@ impl Render for RshperApp {
                             .child(crs_label),
                     ),
             )
-            .children(crs_picker)
             .child(
                 div()
                     .flex()
@@ -843,6 +854,7 @@ impl Render for RshperApp {
                     .bg(TOOLBAR)
                     .child(status),
             )
+            .children(crs_picker)
     }
 }
 
@@ -1004,6 +1016,10 @@ mod tests {
             }),
             "EPSG:3857"
         );
+        cx.simulate_click(menu.center(), Default::default());
+        assert!(cx.read(|cx| view.read(cx).crs_picker_open));
+        cx.simulate_keystrokes("escape");
+        assert!(!cx.read(|cx| view.read(cx).crs_picker_open));
     }
 
     #[gpui::test]

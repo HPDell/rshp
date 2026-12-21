@@ -9,6 +9,7 @@
 ## 功能
 
 - 通过系统文件选择器或命令行打开 Shapefile、GeoJSON、GeoPackage 等文件。
+- 使用系统标题栏，支持最小化、最大化、关闭、拖动和边缘调整窗口大小。
 - GeoPackage 多图层全部加载，默认只显示第一个图层，不创建业务图层组。
 - 图层树显示图层组层级，复选框指示实际可见状态，图层组支持展开和折叠。
 - `Layers` 菜单或面板上的 `Hide` 可隐藏整个图层树，需要时可再次展开；无文件或单图层时默认隐藏，多图层文件自动展开。
@@ -61,7 +62,9 @@ cargo run -p rshper
 cargo run -p rshper -- rshp/examples/data/demo.geojson
 ```
 
-点击 `CRS` 打开坐标系选择器，输入编码、名称、地区或投影方法进行搜索，使用 `Previous` 和 `Next` 翻页。
+点击 `CRS` 打开居中浮动的命令面板式坐标系选择器，输入编码、名称、地区或投影方法进行搜索，使用 `Previous` 和 `Next` 翻页，按 `Esc` 关闭。
+
+![rshper CRS 命令面板](docs/images/crs-palette.png)
 
 ## 测试
 
