@@ -95,13 +95,9 @@ impl RshperApp {
     }
 
     pub(crate) fn render_symbology_editor(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some((id, layer)) = self.selected_layer.and_then(|id| {
-            self.map
-                .read(cx)
-                .tree()
-                .layer(id)
-                .cloned()
-                .map(|layer| (id, layer))
+        let Some((id, layer_name, fields)) = self.selected_layer.and_then(|id| {
+            let layer = self.map.read(cx).tree().layer(id)?;
+            Some((id, layer.name.clone(), attributes(layer)))
         }) else {
             return div()
                 .p_2()
@@ -112,7 +108,7 @@ impl RshperApp {
         let sections = SymbologyTab::ALL
             .into_iter()
             .filter(|tab| enabled.contains(tab))
-            .map(|tab| self.render_symbology_section(id, &layer, tab, cx))
+            .map(|tab| self.render_symbology_section(id, &fields, tab, cx))
             .collect::<Vec<_>>();
 
         div()
@@ -136,7 +132,7 @@ impl RshperApp {
                     .border_b_1()
                     .border_color(BORDER_VARIANT)
                     .text_sm()
-                    .child(format!("Symbology | {}", layer.name))
+                    .child(format!("Symbology | {layer_name}"))
                     .child(
                         div()
                             .id("symbology-close")
@@ -189,7 +185,7 @@ impl RshperApp {
     fn render_symbology_section(
         &mut self,
         id: LayerId,
-        layer: &VectorLayer,
+        fields: &[String],
         tab: SymbologyTab,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -197,7 +193,7 @@ impl RshperApp {
         let content = if collapsed {
             None
         } else {
-            Some(self.render_mapping_controls(id, layer, tab, cx))
+            Some(self.render_mapping_controls(id, fields, tab, cx))
         };
         div()
             .flex()
@@ -235,11 +231,10 @@ impl RshperApp {
     fn render_mapping_controls(
         &mut self,
         id: LayerId,
-        layer: &VectorLayer,
+        fields: &[String],
         tab: SymbologyTab,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let fields = attributes(layer);
         let method = self.symbology_editor.method;
         let mapping = div()
             .flex()
@@ -261,7 +256,7 @@ impl RshperApp {
             .flex()
             .flex_wrap()
             .gap_1()
-            .children(fields.into_iter().map(|field| {
+            .children(fields.iter().cloned().map(|field| {
                 let selected = self.symbology_editor.attribute.as_deref() == Some(field.as_str());
                 let selector = format!("{}-attribute-{field}", tab.label());
                 let label = field.clone();

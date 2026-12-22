@@ -4,8 +4,8 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, KeyDownEvent, PathPromptOptions, Render,
-    SharedString, Window, div, prelude::*, px,
+    AnyElement, Context, Decorations, Entity, FocusHandle, KeyDownEvent, MouseButton,
+    PathPromptOptions, Render, SharedString, Window, div, prelude::*, px,
 };
 use rshp::{
     CrsInfo, GroupId, LayerId, LayerTree, LayerTreeNode, LoadOptions, MapError, MapView,
@@ -36,6 +36,7 @@ pub struct RshperApp {
     collapsed_groups: HashSet<GroupId>,
     pub(crate) symbology_editor: SymbologyEditor,
     current_file: Option<PathBuf>,
+    loading: bool,
     pub(crate) error: Option<String>,
 }
 
@@ -66,6 +67,7 @@ impl RshperApp {
             collapsed_groups: HashSet::new(),
             symbology_editor: SymbologyEditor::default(),
             current_file: None,
+            loading: false,
             error,
         }
     }
@@ -83,15 +85,43 @@ impl RshperApp {
         cx: &mut Context<Self>,
     ) -> Result<(), MapError> {
         let path = path.as_ref();
-        let target = target_for_open(self.crs.as_ref(), path)?;
-        let dataset = VectorDataset::open_with_options(
-            path,
-            LoadOptions {
-                target_crs: target.definition.clone(),
-                ..LoadOptions::default()
-            },
-        )?;
-        let first_source = dataset.layers[0].source_crs.clone();
+        let (dataset, selected_crs) = load_dataset(path, self.crs.as_ref())?;
+        self.apply_dataset(path, dataset, selected_crs, cx);
+        Ok(())
+    }
+
+    fn open_async(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.loading = true;
+        self.error = None;
+        let current_crs = self.crs.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { load_dataset(&path, current_crs.as_ref()) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.loading = false;
+                match result {
+                    Ok((dataset, selected_crs)) => {
+                        let path = dataset.path.clone();
+                        this.apply_dataset(&path, dataset, selected_crs, cx);
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn apply_dataset(
+        &mut self,
+        path: &Path,
+        dataset: VectorDataset,
+        selected_crs: CrsInfo,
+        cx: &mut Context<Self>,
+    ) {
         let tree = tree_from_dataset(dataset);
         self.selected_layer = tree.layers().next().map(|node| node.id);
         self.layers_panel_open = tree.layers().count() > 1;
@@ -99,14 +129,10 @@ impl RshperApp {
         self.attribute_page = 0;
         self.collapsed_groups.clear();
         self.map.update(cx, |map, cx| map.set_tree(tree, cx));
-        if self.crs.is_none() {
-            self.crs = Some(first_source);
-        } else {
-            self.crs = Some(target);
-        }
+        self.crs = Some(selected_crs);
         self.current_file = Some(path.to_path_buf());
+        self.loading = false;
         self.error = None;
-        Ok(())
     }
 
     fn prompt_open(&mut self, cx: &mut Context<Self>) {
@@ -119,8 +145,7 @@ impl RshperApp {
         cx.spawn(async move |this, cx| match paths.await {
             Ok(Ok(Some(paths))) => {
                 if let Some(path) = paths.into_iter().next() {
-                    this.update(cx, |this, cx| this.open_and_report(path, cx))
-                        .ok();
+                    this.update(cx, |this, cx| this.open_async(path, cx)).ok();
                 }
             }
             Ok(Ok(None)) => {}
@@ -545,33 +570,29 @@ impl RshperApp {
     }
 
     fn render_attributes(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let selected = self
-            .selected_layer
-            .and_then(|id| self.map.read(cx).tree().layer(id).cloned());
-        let layer_name = selected
-            .as_ref()
-            .map(|layer| layer.name.clone())
-            .unwrap_or_else(|| "No layer selected".into());
-        let fields = selected
-            .as_ref()
-            .and_then(|layer| layer.features.first())
-            .map(|feature| {
-                feature
-                    .attributes
-                    .iter()
-                    .map(|attribute| attribute.name.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let total = selected
-            .as_ref()
-            .map(|layer| layer.features.len())
-            .unwrap_or(0);
+        let selected = self.selected_layer.and_then(|id| {
+            let layer = self.map.read(cx).tree().layer(id)?;
+            let fields = layer
+                .features
+                .first()
+                .map(|feature| {
+                    feature
+                        .attributes
+                        .iter()
+                        .map(|attribute| attribute.name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Some((layer.name.clone(), fields, layer.features.len()))
+        });
+        let (layer_name, fields, total) =
+            selected.unwrap_or_else(|| ("No layer selected".into(), Vec::new(), 0));
         let page_count = total.div_ceil(ATTRIBUTE_PAGE_SIZE).max(1);
         self.attribute_page = self.attribute_page.min(page_count - 1);
         let page = self.attribute_page;
-        let features = selected
-            .as_ref()
+        let features = self
+            .selected_layer
+            .and_then(|id| self.map.read(cx).tree().layer(id))
             .map(|layer| {
                 layer
                     .features
@@ -752,12 +773,21 @@ impl Render for RshperApp {
             .as_ref()
             .map(|crs| crs.label.clone())
             .unwrap_or_else(|| "Not set".into());
-        let status = self.error.clone().unwrap_or_else(|| {
-            self.current_file
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "Open a vector file to begin".into())
-        });
+        let status = if self.loading {
+            "Loading vector data...".into()
+        } else {
+            self.error.clone().unwrap_or_else(|| {
+                self.current_file
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "Open a vector file to begin".into())
+            })
+        };
+        let titlebar = if matches!(window.window_decorations(), Decorations::Client { .. }) {
+            Some(render_titlebar(window))
+        } else {
+            None
+        };
         if self.crs_picker_open {
             self.crs_focus.focus(window);
         }
@@ -798,6 +828,7 @@ impl Render for RshperApp {
             .size_full()
             .bg(BACKGROUND)
             .text_color(TEXT)
+            .children(titlebar)
             .child(
                 div()
                     .h_8()
@@ -858,6 +889,75 @@ impl Render for RshperApp {
     }
 }
 
+fn render_titlebar(window: &Window) -> impl IntoElement + use<> {
+    let maximize_label = if window.is_maximized() { "❐" } else { "□" };
+    div()
+        .id("window-titlebar")
+        .h_8()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .border_b_1()
+        .border_color(BORDER)
+        .bg(PANEL)
+        .on_mouse_down(MouseButton::Left, |event, window, _| {
+            if event.click_count >= 2 {
+                window.zoom_window();
+            } else {
+                window.start_window_move();
+            }
+        })
+        .on_click(|event, window, _| {
+            if event.is_right_click() {
+                window.show_window_menu(event.position());
+            }
+        })
+        .child(
+            div()
+                .flex_1()
+                .px_2()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child("rshper"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .h_full()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(window_button("−", "window-minimize", |window| {
+                    window.minimize_window();
+                }))
+                .child(window_button(maximize_label, "window-maximize", |window| {
+                    window.zoom_window();
+                }))
+                .child(window_button("×", "window-close", |window| {
+                    window.remove_window();
+                })),
+        )
+}
+
+fn window_button(
+    label: &'static str,
+    selector: &'static str,
+    on_click: impl Fn(&mut Window) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(selector)
+        .debug_selector(|| selector.into())
+        .w_10()
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_xs()
+        .hover(|style| style.bg(HOVER))
+        .child(label)
+        .on_click(move |_, window, _| on_click(window))
+}
+
 fn checkbox<F>(checked: bool, selector: String, on_click: F) -> impl IntoElement + use<F>
 where
     F: Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
@@ -899,6 +999,26 @@ where
         .hover(|style| style.bg(HOVER))
         .child(label)
         .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+}
+
+fn load_dataset(
+    path: &Path,
+    current_crs: Option<&CrsInfo>,
+) -> Result<(VectorDataset, CrsInfo), MapError> {
+    let target = target_for_open(current_crs, path)?;
+    let dataset = VectorDataset::open_with_options(
+        path,
+        LoadOptions {
+            target_crs: target.definition.clone(),
+            ..LoadOptions::default()
+        },
+    )?;
+    let selected = if current_crs.is_none() {
+        dataset.layers[0].source_crs.clone()
+    } else {
+        target
+    };
+    Ok((dataset, selected))
 }
 
 fn target_for_open(current: Option<&CrsInfo>, path: &Path) -> Result<CrsInfo, MapError> {
@@ -1163,6 +1283,22 @@ mod tests {
         let close = cx.debug_bounds("symbology-close").expect("close symbology");
         cx.simulate_click(close.center(), Default::default());
         assert!(!cx.read(|cx| view.read(cx).symbology_editor.open));
+    }
+
+    #[gpui::test]
+    fn async_file_loading(cx: &mut TestAppContext) {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");
+        let (view, cx) = cx.add_window_view(|_, cx| RshperApp::new(cx));
+        view.update(cx, |app, cx| app.open_async(path, cx));
+        assert!(cx.read(|cx| view.read(cx).loading));
+        cx.run_until_parked();
+        assert!(!cx.read(|cx| view.read(cx).loading));
+        assert_eq!(
+            cx.read(|cx| view.read(cx).map.read(cx).tree().feature_count()),
+            5
+        );
+        assert!(cx.read(|cx| view.read(cx).error.is_none()));
     }
 
     #[gpui::test]

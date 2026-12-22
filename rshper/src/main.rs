@@ -22,7 +22,7 @@ fn main() {
                     title: Some("rshper".into()),
                     ..TitlebarOptions::default()
                 }),
-                window_decorations: Some(WindowDecorations::Server),
+                window_decorations: Some(WindowDecorations::Client),
                 is_movable: true,
                 is_resizable: true,
                 is_minimizable: true,
@@ -31,6 +31,7 @@ fn main() {
                 ..WindowOptions::default()
             },
             move |window, cx| {
+                window.set_client_inset(px(6.0));
                 window.set_window_title("rshper");
                 cx.new(|cx| {
                     let mut app = RshperApp::new(cx);

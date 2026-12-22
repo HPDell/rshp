@@ -289,20 +289,9 @@ impl VectorDataset {
                     continue;
                 }
 
-                let wkt = gdal_geometry.wkt()?;
-                let geos_geometry = geos::Geometry::new_from_wkt(&wkt)?;
-                let geos_geometry = if geos_geometry.is_valid()? {
-                    geos_geometry
-                } else if options.repair_invalid {
-                    repaired_count += 1;
-                    geos_geometry.make_valid()?
-                } else {
-                    return Err(MapError::InvalidGeometry {
-                        layer: name.clone(),
-                        reason: geos_geometry.is_valid_reason()?,
-                    });
-                };
-                let mut geometry = Geometry::try_from(&geos_geometry)?;
+                let (mut geometry, repaired) =
+                    geometry_from_gdal(gdal_geometry, &name, options.repair_invalid)?;
+                repaired_count += usize::from(repaired);
                 if let Some(transformer) = &transformer {
                     transform_geometry(&mut geometry, transformer)?;
                 }
@@ -345,6 +334,35 @@ impl VectorDataset {
             repaired_count,
         })
     }
+}
+
+fn geometry_from_gdal(
+    geometry: &gdal::vector::Geometry,
+    layer: &str,
+    repair_invalid: bool,
+) -> Result<(Geometry<f64>, bool), MapError> {
+    let simple = matches!(
+        geometry.geometry_name().as_str(),
+        "POINT" | "MULTIPOINT" | "LINESTRING" | "MULTILINESTRING"
+    );
+    if (simple || geometry.is_valid())
+        && let Ok(converted) = Geometry::try_from(geometry)
+    {
+        return Ok((converted, false));
+    }
+
+    let geos_geometry = geos::Geometry::new_from_wkt(&geometry.wkt()?)?;
+    if geos_geometry.is_valid()? {
+        return Ok((Geometry::try_from(&geos_geometry)?, false));
+    }
+    if !repair_invalid {
+        return Err(MapError::InvalidGeometry {
+            layer: layer.into(),
+            reason: geos_geometry.is_valid_reason()?,
+        });
+    }
+    let repaired = geos_geometry.make_valid()?;
+    Ok((Geometry::try_from(&repaired)?, true))
 }
 
 pub fn crs_display_label(definition: &str) -> String {

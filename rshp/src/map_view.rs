@@ -8,7 +8,7 @@ use gpui::{
 use crate::{
     GroupId, GroupUpdate, LayerGroup, LayerId, LayerNode, LayerTree, LayerTreeError, LayerTreeNode,
     LoadOptions, MapError, VectorDataset, VectorLayer, Viewport,
-    renderer::{ImageCache, paint_feature},
+    renderer::{ImageCache, paint_layer},
     symbology::{Color, LayerSymbology},
 };
 
@@ -355,19 +355,16 @@ impl Render for MapView {
                                         .get(&layer_id)
                                         .cloned()
                                         .unwrap_or_else(|| LayerSymbology::new(color));
-                                    for feature in &layer.features {
-                                        if feature.bounds.intersects(visible) {
-                                            paint_feature(
-                                                feature,
-                                                &symbology,
-                                                viewport,
-                                                bounds,
-                                                images.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    }
+                                    paint_layer(
+                                        &layer.features,
+                                        visible,
+                                        &symbology,
+                                        viewport,
+                                        bounds,
+                                        images.clone(),
+                                        window,
+                                        cx,
+                                    );
                                 }
                             },
                         )

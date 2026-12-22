@@ -2,17 +2,288 @@ use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc, sync::Arc
 
 use geo_types::{Coord, Geometry, LineString, Polygon};
 use gpui::{
-    App, Bounds, Corners, Image, ImageFormat, PathBuilder, PathStyle, Pixels, Point, RenderImage,
-    StrokeOptions, Window, point, px,
+    App, Bounds, Corners, FillOptions, FillRule, Image, ImageFormat, PathBuilder, PathStyle,
+    Pixels, Point, RenderImage, StrokeOptions, Window, point, px,
 };
 use lyon::tessellation::{LineCap, LineJoin};
 
 use crate::{
-    Feature, Viewport,
-    symbology::{FillPattern, LayerSymbology, LineEnd, LineType, PointShape},
+    Feature, MapBounds, Viewport,
+    symbology::{Color, FillPattern, LayerSymbology, LineEnd, LineType, PointShape, SymbolValue},
 };
 
 pub(crate) type ImageCache = Rc<RefCell<BTreeMap<PathBuf, Arc<RenderImage>>>>;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_layer(
+    features: &[Feature],
+    visible: MapBounds,
+    symbology: &LayerSymbology,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
+    images: ImageCache,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some(style) = StaticStyle::new(symbology)
+        && paint_static_layer(features, visible, &style, viewport, bounds, window)
+    {
+        return;
+    }
+    for feature in features {
+        if feature.bounds.intersects(visible) {
+            paint_feature(
+                feature,
+                symbology,
+                viewport,
+                bounds,
+                images.clone(),
+                window,
+                cx,
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StaticStyle {
+    point_size: f32,
+    point_fill: Color,
+    point_col: Color,
+    point_lwd: f32,
+    point_fill_alpha: f32,
+    point_col_alpha: f32,
+    line_col: Color,
+    line_lwd: f32,
+    line_alpha: f32,
+    linejoin: crate::symbology::LineJoin,
+    lineend: LineEnd,
+    polygon_fill: Color,
+    polygon_col: Color,
+    polygon_lwd: f32,
+    polygon_fill_alpha: f32,
+    polygon_col_alpha: f32,
+}
+
+impl StaticStyle {
+    fn new(style: &LayerSymbology) -> Option<Self> {
+        macro_rules! constant {
+            ($value:expr) => {
+                match &$value {
+                    SymbolValue::Constant(value) => *value,
+                    SymbolValue::Mapped(_) => return None,
+                }
+            };
+        }
+        if !matches!(
+            style.points.shape,
+            SymbolValue::Constant(PointShape::Circle)
+        ) || !matches!(style.points.lty, SymbolValue::Constant(LineType::Solid))
+            || !matches!(style.lines.lty, SymbolValue::Constant(LineType::Solid))
+            || !matches!(style.polygons.lty, SymbolValue::Constant(LineType::Solid))
+            || !matches!(
+                style.polygons.pattern,
+                SymbolValue::Constant(FillPattern::None)
+            )
+        {
+            return None;
+        }
+        Some(Self {
+            point_size: constant!(style.points.size),
+            point_fill: constant!(style.points.fill),
+            point_col: constant!(style.points.col),
+            point_lwd: constant!(style.points.lwd),
+            point_fill_alpha: constant!(style.points.fill_alpha),
+            point_col_alpha: constant!(style.points.col_alpha),
+            line_col: constant!(style.lines.col),
+            line_lwd: constant!(style.lines.lwd),
+            line_alpha: constant!(style.lines.col_alpha),
+            linejoin: style.lines.linejoin,
+            lineend: style.lines.lineend,
+            polygon_fill: constant!(style.polygons.fill),
+            polygon_col: constant!(style.polygons.col),
+            polygon_lwd: constant!(style.polygons.lwd),
+            polygon_fill_alpha: constant!(style.polygons.fill_alpha),
+            polygon_col_alpha: constant!(style.polygons.col_alpha),
+        })
+    }
+}
+
+fn paint_static_layer(
+    features: &[Feature],
+    visible: MapBounds,
+    style: &StaticStyle,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) -> bool {
+    let mut point_fill = PathBuilder::fill().with_style(PathStyle::Fill(
+        FillOptions::default().with_fill_rule(FillRule::NonZero),
+    ));
+    let mut point_stroke = stroke_builder(
+        style.point_lwd,
+        LineType::Solid,
+        style.linejoin,
+        style.lineend,
+    );
+    let mut line_stroke = stroke_builder(
+        style.line_lwd,
+        LineType::Solid,
+        style.linejoin,
+        style.lineend,
+    );
+    let mut polygon_fill = PathBuilder::fill();
+    let mut polygon_stroke = stroke_builder(
+        style.polygon_lwd,
+        LineType::Solid,
+        style.linejoin,
+        style.lineend,
+    );
+    for feature in features {
+        if feature.bounds.intersects(visible)
+            && !add_static_geometry(
+                &feature.geometry,
+                style,
+                viewport,
+                bounds,
+                &mut point_fill,
+                &mut point_stroke,
+                &mut line_stroke,
+                &mut polygon_fill,
+                &mut polygon_stroke,
+            )
+        {
+            return false;
+        }
+    }
+    if let Ok(path) = point_fill.build() {
+        window.paint_path(path, style.point_fill.gpui(style.point_fill_alpha));
+    }
+    if let Ok(path) = point_stroke.build() {
+        window.paint_path(path, style.point_col.gpui(style.point_col_alpha));
+    }
+    if let Ok(path) = line_stroke.build() {
+        window.paint_path(path, style.line_col.gpui(style.line_alpha));
+    }
+    if let Ok(path) = polygon_fill.build() {
+        window.paint_path(path, style.polygon_fill.gpui(style.polygon_fill_alpha));
+    }
+    if let Ok(path) = polygon_stroke.build() {
+        window.paint_path(path, style.polygon_col.gpui(style.polygon_col_alpha));
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_static_geometry(
+    geometry: &Geometry<f64>,
+    style: &StaticStyle,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
+    point_fill: &mut PathBuilder,
+    point_stroke: &mut PathBuilder,
+    line_stroke: &mut PathBuilder,
+    polygon_fill: &mut PathBuilder,
+    polygon_stroke: &mut PathBuilder,
+) -> bool {
+    match geometry {
+        Geometry::Point(point) => add_static_circle(
+            point.0,
+            style.point_size,
+            viewport,
+            bounds,
+            point_fill,
+            point_stroke,
+        ),
+        Geometry::MultiPoint(points) => {
+            for point in &points.0 {
+                add_static_circle(
+                    point.0,
+                    style.point_size,
+                    viewport,
+                    bounds,
+                    point_fill,
+                    point_stroke,
+                );
+            }
+        }
+        Geometry::Line(line) => {
+            let line = LineString(vec![line.start, line.end]);
+            add_line(line_stroke, &line, viewport, bounds);
+        }
+        Geometry::LineString(line) => add_line(line_stroke, line, viewport, bounds),
+        Geometry::MultiLineString(lines) => {
+            for line in &lines.0 {
+                add_line(line_stroke, line, viewport, bounds);
+            }
+        }
+        Geometry::Polygon(polygon) => {
+            add_static_polygon(polygon, viewport, bounds, polygon_fill, polygon_stroke)
+        }
+        Geometry::MultiPolygon(polygons) => {
+            for polygon in &polygons.0 {
+                add_static_polygon(polygon, viewport, bounds, polygon_fill, polygon_stroke);
+            }
+        }
+        Geometry::GeometryCollection(collection) => {
+            for geometry in &collection.0 {
+                if !add_static_geometry(
+                    geometry,
+                    style,
+                    viewport,
+                    bounds,
+                    point_fill,
+                    point_stroke,
+                    line_stroke,
+                    polygon_fill,
+                    polygon_stroke,
+                ) {
+                    return false;
+                }
+            }
+        }
+        Geometry::Rect(_) | Geometry::Triangle(_) => return false,
+    }
+    true
+}
+
+fn add_static_circle(
+    coordinate: Coord<f64>,
+    size: f32,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
+    fill: &mut PathBuilder,
+    stroke: &mut PathBuilder,
+) {
+    let center = viewport.map_to_screen(coordinate, bounds);
+    let radius = size.max(0.5);
+    let mut vertices = Vec::with_capacity(8);
+    for index in 0..8 {
+        let angle = index as f32 * std::f32::consts::TAU / 8.0;
+        vertices.push(point(
+            center.x + px(radius * angle.cos()),
+            center.y + px(radius * angle.sin()),
+        ));
+    }
+    for builder in [fill, stroke] {
+        builder.add_polygon(&vertices, true);
+    }
+}
+
+fn add_static_polygon(
+    polygon: &Polygon<f64>,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
+    fill: &mut PathBuilder,
+    stroke: &mut PathBuilder,
+) {
+    for builder in [fill, stroke] {
+        add_ring(builder, polygon.exterior(), viewport, bounds);
+        for ring in polygon.interiors() {
+            add_ring(builder, ring, viewport, bounds);
+        }
+    }
+}
 
 pub(crate) fn paint_feature(
     feature: &Feature,
