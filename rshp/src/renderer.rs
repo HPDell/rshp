@@ -3,10 +3,16 @@ use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc, sync::Arc
 use gdal::vector::ToGdal;
 use geo_types::{Coord, Geometry, LineString, Polygon};
 use gpui::{
-    App, Bounds, Corners, FillOptions, FillRule, Image, ImageFormat, PathBuilder, PathStyle,
-    Pixels, Point, RenderImage, StrokeOptions, Window, point, px,
+    App, BorderStyle, Bounds, Corners, FillOptions, FillRule, Image, ImageFormat, PathBuilder,
+    PathStyle, Pixels, Point, RenderImage, StrokeOptions, Window, point, px, quad,
 };
-use lyon::tessellation::{LineCap, LineJoin};
+use lyon::{
+    path::Path as LyonPath,
+    tessellation::{
+        BuffersBuilder, FillTessellator, FillVertex, LineCap, LineJoin, StrokeTessellator,
+        StrokeVertex, VertexBuffers,
+    },
+};
 
 use crate::{
     Feature, LayerId, MapBounds, Viewport,
@@ -15,8 +21,26 @@ use crate::{
 
 pub(crate) type ImageCache = Rc<RefCell<BTreeMap<PathBuf, Arc<RenderImage>>>>;
 const SIMPLIFICATION_STEPS_PER_OCTAVE: i32 = 16;
-pub(crate) type SimplificationCache =
-    Rc<RefCell<BTreeMap<LayerId, (i32, Arc<Vec<Geometry<f64>>>)>>>;
+
+pub(crate) struct GeometryMesh {
+    origin: Coord<f64>,
+    batches: Vec<VertexBuffers<lyon::math::Point, u16>>,
+}
+
+pub(crate) struct StrokeMesh {
+    geometry: GeometryMesh,
+    width: u32,
+    join: crate::symbology::LineJoin,
+    end: LineEnd,
+}
+
+type CachedGeometry = (
+    i32,
+    Arc<Vec<Geometry<f64>>>,
+    Option<Arc<GeometryMesh>>,
+    Option<Arc<StrokeMesh>>,
+);
+pub(crate) type SimplificationCache = Rc<RefCell<BTreeMap<LayerId, CachedGeometry>>>;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_layer(
@@ -31,15 +55,17 @@ pub(crate) fn paint_layer(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let geometries = simplified_geometries(layer_id, features, viewport, simplifications);
+    let geometries = simplified_geometries(layer_id, features, viewport, simplifications.clone());
     if let Some(style) = StaticStyle::new(symbology)
         && paint_static_layer(
+            layer_id,
             features,
             &geometries,
             visible,
             &style,
             viewport,
             bounds,
+            simplifications.clone(),
             window,
         )
     {
@@ -68,7 +94,7 @@ fn simplified_geometries(
     cache: SimplificationCache,
 ) -> Arc<Vec<Geometry<f64>>> {
     let (level, tolerance) = simplification_tolerance(viewport.pixels_per_unit);
-    if let Some((cached_level, geometries)) = cache.borrow().get(&layer_id)
+    if let Some((cached_level, geometries, _, _)) = cache.borrow().get(&layer_id)
         && *cached_level == level
     {
         return Arc::clone(geometries);
@@ -81,7 +107,7 @@ fn simplified_geometries(
     );
     cache
         .borrow_mut()
-        .insert(layer_id, (level, Arc::clone(&geometries)));
+        .insert(layer_id, (level, Arc::clone(&geometries), None, None));
     geometries
 }
 
@@ -91,8 +117,12 @@ fn simplification_tolerance(pixels_per_unit: f64) -> (i32, f64) {
     (level, tolerance)
 }
 
+fn is_point_geometry(geometry: &Geometry<f64>) -> bool {
+    matches!(geometry, Geometry::Point(_) | Geometry::MultiPoint(_))
+}
+
 fn simplify_geometry(geometry: &Geometry<f64>, tolerance: f64) -> Geometry<f64> {
-    if !tolerance.is_finite() || tolerance <= 0.0 {
+    if is_point_geometry(geometry) || !tolerance.is_finite() || tolerance <= 0.0 {
         return geometry.clone();
     }
     geometry
@@ -232,15 +262,36 @@ impl StaticBatch {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_static_layer(
+    layer_id: LayerId,
     features: &[Feature],
     geometries: &[Geometry<f64>],
     visible: MapBounds,
     style: &StaticStyle,
     viewport: Viewport,
     bounds: Bounds<Pixels>,
+    simplifications: SimplificationCache,
     window: &mut Window,
 ) -> bool {
+    if paint_static_points(
+        features, geometries, visible, style, viewport, bounds, window,
+    ) {
+        return true;
+    }
+    if paint_cached_polygon_layer(
+        layer_id,
+        features,
+        geometries,
+        visible,
+        style,
+        viewport,
+        bounds,
+        simplifications,
+        window,
+    ) {
+        return true;
+    }
     let mut batch = StaticBatch::new(style);
     for (index, feature) in features.iter().enumerate() {
         if !feature.bounds.intersects(visible) {
@@ -268,6 +319,390 @@ fn paint_static_layer(
     }
     batch.paint(style, window);
     true
+}
+
+fn paint_static_points(
+    features: &[Feature],
+    geometries: &[Geometry<f64>],
+    visible: MapBounds,
+    style: &StaticStyle,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) -> bool {
+    if !geometries.iter().all(is_point_geometry) {
+        return false;
+    }
+    window.paint_layer(bounds, |window| {
+        for (index, feature) in features.iter().enumerate() {
+            if !feature.bounds.intersects(visible) {
+                continue;
+            }
+            match &geometries[index] {
+                Geometry::Point(point) => {
+                    paint_static_point_quad(point.0, style, viewport, bounds, window)
+                }
+                Geometry::MultiPoint(points) => {
+                    for point in &points.0 {
+                        paint_static_point_quad(point.0, style, viewport, bounds, window);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    true
+}
+
+fn paint_static_point_quad(
+    coordinate: Coord<f64>,
+    style: &StaticStyle,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let center = viewport.map_to_screen(coordinate, bounds);
+    let radius = px(style.point_size.max(0.5));
+    if center.x + radius < bounds.origin.x
+        || center.x - radius > bounds.bottom_right().x
+        || center.y + radius < bounds.origin.y
+        || center.y - radius > bounds.bottom_right().y
+    {
+        return;
+    }
+    let diameter = radius * 2.0;
+    let point_bounds = Bounds {
+        origin: point(center.x - radius, center.y - radius),
+        size: gpui::size(diameter, diameter),
+    };
+    window.paint_quad(quad(
+        point_bounds,
+        Corners::all(radius),
+        style.point_fill.gpui(style.point_fill_alpha),
+        px(style.point_lwd),
+        style.point_col.gpui(style.point_col_alpha),
+        BorderStyle::default(),
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_cached_polygon_layer(
+    layer_id: LayerId,
+    features: &[Feature],
+    geometries: &[Geometry<f64>],
+    visible: MapBounds,
+    style: &StaticStyle,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
+    cache: SimplificationCache,
+    window: &mut Window,
+) -> bool {
+    if !geometries
+        .iter()
+        .all(|geometry| matches!(geometry, Geometry::Polygon(_) | Geometry::MultiPolygon(_)))
+    {
+        return false;
+    }
+    let level = simplification_tolerance(viewport.pixels_per_unit).0;
+    let cached = cache
+        .borrow()
+        .get(&layer_id)
+        .and_then(|(cached_level, _, mesh, _)| {
+            (*cached_level == level).then(|| mesh.clone()).flatten()
+        });
+    let mesh = match cached {
+        Some(mesh) => mesh,
+        None => {
+            let Some(origin) = features.first().map(|feature| feature.bounds.center()) else {
+                return false;
+            };
+            let Some(mesh) = build_fill_mesh(geometries, origin) else {
+                return false;
+            };
+            let mesh = Arc::new(mesh);
+            if let Some((cached_level, _, cached_mesh, _)) = cache.borrow_mut().get_mut(&layer_id)
+                && *cached_level == level
+            {
+                *cached_mesh = Some(Arc::clone(&mesh));
+            }
+            mesh
+        }
+    };
+    paint_geometry_mesh(
+        &mesh,
+        style.polygon_fill.gpui(style.polygon_fill_alpha),
+        viewport,
+        bounds,
+        window,
+    );
+    if !paint_cached_polygon_strokes(
+        layer_id,
+        geometries,
+        mesh.origin,
+        style,
+        viewport,
+        bounds,
+        cache,
+        window,
+    ) {
+        paint_polygon_strokes(
+            features, geometries, visible, style, viewport, bounds, window,
+        );
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_cached_polygon_strokes(
+    layer_id: LayerId,
+    geometries: &[Geometry<f64>],
+    origin: Coord<f64>,
+    style: &StaticStyle,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
+    cache: SimplificationCache,
+    window: &mut Window,
+) -> bool {
+    let level = simplification_tolerance(viewport.pixels_per_unit).0;
+    let cached = cache
+        .borrow()
+        .get(&layer_id)
+        .and_then(|(cached_level, _, _, stroke)| {
+            stroke.as_ref().filter(|stroke| {
+                *cached_level == level
+                    && stroke.width == style.polygon_lwd.to_bits()
+                    && stroke.join == style.linejoin
+                    && stroke.end == style.lineend
+            })
+        })
+        .cloned();
+    let stroke = match cached {
+        Some(stroke) => stroke,
+        None => {
+            let reference_scale =
+                2.0f64.powf(-level as f64 / SIMPLIFICATION_STEPS_PER_OCTAVE as f64);
+            let options = stroke_options(
+                style.polygon_lwd / reference_scale as f32,
+                style.linejoin,
+                style.lineend,
+            )
+            .with_tolerance(0.1 / reference_scale as f32);
+            let Some(geometry) = build_stroke_mesh(geometries, origin, &options) else {
+                return false;
+            };
+            let stroke = Arc::new(StrokeMesh {
+                geometry,
+                width: style.polygon_lwd.to_bits(),
+                join: style.linejoin,
+                end: style.lineend,
+            });
+            if let Some((cached_level, _, _, cached_stroke)) = cache.borrow_mut().get_mut(&layer_id)
+                && *cached_level == level
+            {
+                *cached_stroke = Some(Arc::clone(&stroke));
+            }
+            stroke
+        }
+    };
+    paint_geometry_mesh(
+        &stroke.geometry,
+        style.polygon_col.gpui(style.polygon_col_alpha),
+        viewport,
+        bounds,
+        window,
+    );
+    true
+}
+
+fn paint_geometry_mesh(
+    mesh: &GeometryMesh,
+    color: gpui::Hsla,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    for batch in mesh.batches.iter().cloned() {
+        let mut batch = batch;
+        for vertex in &mut batch.vertices {
+            let screen = viewport.map_to_screen(
+                Coord {
+                    x: mesh.origin.x + vertex.x as f64,
+                    y: mesh.origin.y + vertex.y as f64,
+                },
+                bounds,
+            );
+            *vertex = lyon::math::point(f32::from(screen.x), f32::from(screen.y));
+        }
+        window.paint_path(PathBuilder::build_path(batch), color);
+    }
+}
+
+fn build_fill_mesh(geometries: &[Geometry<f64>], origin: Coord<f64>) -> Option<GeometryMesh> {
+    let mut batches = Vec::new();
+    let mut builder = LyonPath::builder();
+    let mut vertices = 0;
+    for geometry in geometries {
+        let geometry_vertices = geometry_vertex_count(geometry);
+        if vertices > 0 && vertices + geometry_vertices > MAX_STATIC_BATCH_VERTICES {
+            batches.push(tessellate_fill_path(&mut builder)?);
+            vertices = 0;
+        }
+        match geometry {
+            Geometry::Polygon(polygon) => add_fill_polygon(&mut builder, polygon, origin),
+            Geometry::MultiPolygon(polygons) => {
+                for polygon in &polygons.0 {
+                    add_fill_polygon(&mut builder, polygon, origin);
+                }
+            }
+            _ => return None,
+        }
+        vertices += geometry_vertices;
+    }
+    if vertices > 0 {
+        batches.push(tessellate_fill_path(&mut builder)?);
+    }
+    Some(GeometryMesh { origin, batches })
+}
+
+fn build_stroke_mesh(
+    geometries: &[Geometry<f64>],
+    origin: Coord<f64>,
+    options: &StrokeOptions,
+) -> Option<GeometryMesh> {
+    let mut batches = Vec::new();
+    let mut builder = LyonPath::builder();
+    let mut vertices = 0;
+    for geometry in geometries {
+        let geometry_vertices = geometry_vertex_count(geometry);
+        if vertices > 0 && vertices + geometry_vertices > MAX_STATIC_BATCH_VERTICES {
+            batches.push(tessellate_stroke_path(&mut builder, options)?);
+            vertices = 0;
+        }
+        match geometry {
+            Geometry::Polygon(polygon) => add_fill_polygon(&mut builder, polygon, origin),
+            Geometry::MultiPolygon(polygons) => {
+                for polygon in &polygons.0 {
+                    add_fill_polygon(&mut builder, polygon, origin);
+                }
+            }
+            _ => return None,
+        }
+        vertices += geometry_vertices;
+    }
+    if vertices > 0 {
+        batches.push(tessellate_stroke_path(&mut builder, options)?);
+    }
+    Some(GeometryMesh { origin, batches })
+}
+
+fn tessellate_stroke_path(
+    builder: &mut lyon::path::Builder,
+    options: &StrokeOptions,
+) -> Option<VertexBuffers<lyon::math::Point, u16>> {
+    let path = std::mem::replace(builder, LyonPath::builder()).build();
+    let mut buffers = VertexBuffers::new();
+    StrokeTessellator::new()
+        .tessellate_path(
+            &path,
+            options,
+            &mut BuffersBuilder::new(&mut buffers, |vertex: StrokeVertex| vertex.position()),
+        )
+        .ok()?;
+    Some(buffers)
+}
+
+fn add_fill_polygon(builder: &mut lyon::path::Builder, polygon: &Polygon<f64>, origin: Coord<f64>) {
+    for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors()) {
+        for (index, coordinate) in ring.0.iter().enumerate() {
+            let position = lyon::math::point(
+                (coordinate.x - origin.x) as f32,
+                (coordinate.y - origin.y) as f32,
+            );
+            if index == 0 {
+                builder.begin(position);
+            } else {
+                builder.line_to(position);
+            }
+        }
+        builder.close();
+    }
+}
+
+fn tessellate_fill_path(
+    builder: &mut lyon::path::Builder,
+) -> Option<VertexBuffers<lyon::math::Point, u16>> {
+    let path = std::mem::replace(builder, LyonPath::builder()).build();
+    let mut buffers = VertexBuffers::new();
+    FillTessellator::new()
+        .tessellate_path(
+            &path,
+            &FillOptions::default(),
+            &mut BuffersBuilder::new(&mut buffers, |vertex: FillVertex| vertex.position()),
+        )
+        .ok()?;
+    Some(buffers)
+}
+
+fn paint_polygon_strokes(
+    features: &[Feature],
+    geometries: &[Geometry<f64>],
+    visible: MapBounds,
+    style: &StaticStyle,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let mut builder = stroke_builder(
+        style.polygon_lwd,
+        LineType::Solid,
+        style.linejoin,
+        style.lineend,
+    );
+    let mut vertices = 0;
+    for (index, feature) in features.iter().enumerate() {
+        if !feature.bounds.intersects(visible) {
+            continue;
+        }
+        let geometry_vertices = geometry_vertex_count(&geometries[index]);
+        if vertices > 0 && vertices + geometry_vertices > MAX_STATIC_BATCH_VERTICES {
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, style.polygon_col.gpui(style.polygon_col_alpha));
+            }
+            builder = stroke_builder(
+                style.polygon_lwd,
+                LineType::Solid,
+                style.linejoin,
+                style.lineend,
+            );
+            vertices = 0;
+        }
+        match &geometries[index] {
+            Geometry::Polygon(polygon) => {
+                add_polygon_rings(&mut builder, polygon, viewport, bounds)
+            }
+            Geometry::MultiPolygon(polygons) => {
+                for polygon in &polygons.0 {
+                    add_polygon_rings(&mut builder, polygon, viewport, bounds);
+                }
+            }
+            _ => {}
+        }
+        vertices += geometry_vertices;
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, style.polygon_col.gpui(style.polygon_col_alpha));
+    }
+}
+
+fn add_polygon_rings(
+    builder: &mut PathBuilder,
+    polygon: &Polygon<f64>,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
+) {
+    for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors()) {
+        add_ring(builder, ring, viewport, bounds);
+    }
 }
 
 fn geometry_vertex_count(geometry: &Geometry<f64>) -> usize {
@@ -961,18 +1396,13 @@ fn paint_image_data(
         .is_ok()
 }
 
-fn stroke_builder(
-    width: f32,
-    line_type: LineType,
-    join: crate::symbology::LineJoin,
-    end: LineEnd,
-) -> PathBuilder {
+fn stroke_options(width: f32, join: crate::symbology::LineJoin, end: LineEnd) -> StrokeOptions {
     let cap = match end {
         LineEnd::Round => LineCap::Round,
         LineEnd::Butt => LineCap::Butt,
         LineEnd::Square => LineCap::Square,
     };
-    let options = StrokeOptions::default()
+    StrokeOptions::default()
         .with_line_width(width.max(0.1))
         .with_line_join(match join {
             crate::symbology::LineJoin::Round => LineJoin::Round,
@@ -980,7 +1410,16 @@ fn stroke_builder(
             crate::symbology::LineJoin::Miter => LineJoin::Miter,
         })
         .with_start_cap(cap)
-        .with_end_cap(cap);
+        .with_end_cap(cap)
+}
+
+fn stroke_builder(
+    width: f32,
+    line_type: LineType,
+    join: crate::symbology::LineJoin,
+    end: LineEnd,
+) -> PathBuilder {
+    let options = stroke_options(width, join, end);
     let builder = PathBuilder::stroke(px(width.max(0.1))).with_style(PathStyle::Stroke(options));
     match line_type {
         LineType::Solid => builder,
@@ -1039,6 +1478,19 @@ mod tests {
     }
 
     #[test]
+    fn point_layers_use_the_quad_rendering_path() {
+        assert!(is_point_geometry(&Geometry::Point(geo_types::Point::new(
+            1.0, 2.0
+        ))));
+        assert!(is_point_geometry(&Geometry::MultiPoint(
+            geo_types::MultiPoint::new(vec![geo_types::Point::new(1.0, 2.0)])
+        )));
+        assert!(!is_point_geometry(&Geometry::LineString(LineString::from(
+            vec![(0.0, 0.0), (1.0, 1.0)]
+        ))));
+    }
+
+    #[test]
     fn simplification_tolerance_does_not_exceed_one_screen_pixel() {
         for scale in [0.01, 1.0, 1.1, 100.0] {
             let (_, tolerance) = simplification_tolerance(scale);
@@ -1060,6 +1512,34 @@ mod tests {
             panic!("simplification changed the geometry type");
         };
         assert_eq!(line.0.len(), 2);
+    }
+
+    #[test]
+    fn polygon_mesh_uses_feature_local_coordinates() {
+        let origin = Coord {
+            x: 10000.0,
+            y: 20000.0,
+        };
+        let polygon = Polygon::new(
+            LineString::from(vec![
+                (10000.0, 20000.0),
+                (10001.0, 20000.0),
+                (10001.0, 20001.0),
+                (10000.0, 20001.0),
+                (10000.0, 20000.0),
+            ]),
+            Vec::new(),
+        );
+        let mesh = build_fill_mesh(&[Geometry::Polygon(polygon)], origin).unwrap();
+        assert_eq!(mesh.origin, origin);
+        assert_eq!(mesh.batches.len(), 1);
+        assert!(!mesh.batches[0].indices.is_empty());
+        assert!(
+            mesh.batches[0]
+                .vertices
+                .iter()
+                .all(|vertex| vertex.x.abs() <= 1.0 && vertex.y.abs() <= 1.0)
+        );
     }
 
     #[test]
