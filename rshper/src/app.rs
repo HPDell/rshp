@@ -1572,6 +1572,11 @@ mod tests {
             .debug_bounds("Fill-mapping-Continuous")
             .expect("continuous mapping");
         cx.simulate_click(continuous.center(), Default::default());
+        assert!(cx.debug_bounds("Fill-attribute-code").is_none());
+        let attribute = cx
+            .debug_bounds("Fill-attribute-select")
+            .expect("Fill attribute dropdown");
+        cx.simulate_click(attribute.center(), Default::default());
         let code = cx
             .debug_bounds("Fill-attribute-code")
             .expect("code attribute");
@@ -1583,10 +1588,12 @@ mod tests {
                 .read(cx)
                 .layer_symbology(LayerId(1))
                 .unwrap();
-            matches!(
-                style.points.fill,
-                SymbolValue::Mapped(Scale::Continuous { .. })
-            )
+            match &style.points.fill {
+                SymbolValue::Mapped(scale @ Scale::Continuous { .. }) => {
+                    scale.attribute() == "code"
+                }
+                _ => false,
+            }
         }));
 
         let size = cx.debug_bounds("section-Size").expect("size tab");
@@ -1595,6 +1602,14 @@ mod tests {
             .debug_bounds("Size-mapping-Classified")
             .expect("classified mapping");
         cx.simulate_click(classified.center(), Default::default());
+        let attribute = cx
+            .debug_bounds("Size-attribute-select")
+            .expect("Size attribute dropdown");
+        cx.simulate_click(attribute.center(), Default::default());
+        let score = cx
+            .debug_bounds("Size-attribute-score")
+            .expect("score attribute");
+        cx.simulate_click(score.center(), Default::default());
         assert!(cx.read(|cx| {
             let style = view
                 .read(cx)
@@ -1602,10 +1617,17 @@ mod tests {
                 .read(cx)
                 .layer_symbology(LayerId(1))
                 .unwrap();
-            matches!(
-                style.points.size,
-                SymbolValue::Mapped(Scale::Classified { .. })
-            )
+            let size_uses_score = match &style.points.size {
+                SymbolValue::Mapped(scale @ Scale::Classified { .. }) => {
+                    scale.attribute() == "score"
+                }
+                _ => false,
+            };
+            let fill_still_uses_code = match &style.points.fill {
+                SymbolValue::Mapped(scale) => scale.attribute() == "code",
+                _ => false,
+            };
+            size_uses_score && fill_still_uses_code
         }));
 
         let shape_tab = cx.debug_bounds("section-Shape/Lty").expect("shape tab");

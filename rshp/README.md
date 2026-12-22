@@ -7,7 +7,7 @@
 - `VectorDataset`：读取 Shapefile、GeoJSON、GeoPackage 等矢量数据并保留源 CRS。
 - `Feature`、`Attribute`、`AttributeValue`：按字段顺序保存要素属性，支持空值、整数、浮点数和文本。
 - `LayerTree`：管理图层组、矢量图层、父子关系和显隐状态。
-- `MapView`：绘制可见图层，提供平移、缩放、右下角浮动缩放按钮、Fit 和 CRS 重投影；背景与按钮颜色可通过 `MapStyle` 配置。
+- `MapView`：绘制可见图层，提供平移、缩放、右下角浮动缩放按钮、Fit 和 CRS 重投影；背景与按钮颜色可通过 `MapStyle` 配置。绘制时按不超过 1 像素对应的地图距离使用 GDAL 保持拓扑简化，并按比例尺缓存结果。
 - `symbology`：tmap 风格符号模型，支持点/线/面参数、图片符号、线型、面图案和透明度。
 - `Scale`、`SymbolValue`：支持常量、连续、分级和离散属性映射。
 - `Viewport`：处理地图坐标与屏幕坐标转换。

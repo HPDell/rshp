@@ -8,7 +8,7 @@ use gpui::{
 use crate::{
     GroupId, GroupUpdate, LayerGroup, LayerId, LayerNode, LayerTree, LayerTreeError, LayerTreeNode,
     LoadOptions, MapError, VectorDataset, VectorLayer, Viewport,
-    renderer::{ImageCache, paint_layer},
+    renderer::{ImageCache, SimplificationCache, paint_layer},
     symbology::{Color, LayerSymbology},
 };
 
@@ -52,6 +52,7 @@ pub struct MapView {
     style: MapStyle,
     symbology: BTreeMap<LayerId, LayerSymbology>,
     images: ImageCache,
+    simplifications: SimplificationCache,
 }
 
 impl MapView {
@@ -77,6 +78,7 @@ impl MapView {
             style: MapStyle::default(),
             symbology: BTreeMap::new(),
             images: ImageCache::default(),
+            simplifications: SimplificationCache::default(),
         }
     }
 
@@ -102,6 +104,7 @@ impl MapView {
     pub fn set_tree(&mut self, tree: LayerTree, cx: &mut Context<Self>) {
         self.tree = Arc::new(tree);
         self.symbology.clear();
+        self.simplifications.borrow_mut().clear();
         self.fit_pending.set(true);
         cx.notify();
     }
@@ -233,6 +236,7 @@ impl MapView {
         change: impl FnOnce(&mut LayerTree) -> R,
     ) -> R {
         let result = change(Arc::make_mut(&mut self.tree));
+        self.simplifications.borrow_mut().clear();
         self.fit_pending.set(true);
         cx.notify();
         result
@@ -306,6 +310,7 @@ impl Render for MapView {
         let paint_tree = Arc::clone(&tree);
         let layer_styles = self.symbology.clone();
         let images = Rc::clone(&self.images);
+        let simplifications = Rc::clone(&self.simplifications);
         let viewport = Rc::clone(&self.viewport);
         let canvas_bounds = Rc::clone(&self.canvas_bounds);
         let fit_pending = Rc::clone(&self.fit_pending);
@@ -356,12 +361,14 @@ impl Render for MapView {
                                         .cloned()
                                         .unwrap_or_else(|| LayerSymbology::new(color));
                                     paint_layer(
+                                        layer_id,
                                         &layer.features,
                                         visible,
                                         &symbology,
                                         viewport,
                                         bounds,
                                         images.clone(),
+                                        simplifications.clone(),
                                         window,
                                         cx,
                                     );

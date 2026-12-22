@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{AnyElement, Context, PathPromptOptions, SharedString, Window, div, prelude::*};
 use rshp::{
@@ -47,7 +47,8 @@ pub struct SymbologyEditor {
     pub open: bool,
     pub tab: SymbologyTab,
     pub method: MappingMethod,
-    pub attribute: Option<String>,
+    pub attributes: BTreeMap<SymbologyTab, String>,
+    pub attribute_dropdown: Option<SymbologyTab>,
     pub enabled: BTreeSet<SymbologyTab>,
     pub collapsed: BTreeSet<SymbologyTab>,
 }
@@ -58,7 +59,8 @@ impl Default for SymbologyEditor {
             open: false,
             tab: SymbologyTab::Fill,
             method: MappingMethod::Constant,
-            attribute: None,
+            attributes: BTreeMap::new(),
+            attribute_dropdown: None,
             enabled: SymbologyTab::ALL.into_iter().collect(),
             collapsed: [
                 SymbologyTab::Size,
@@ -84,12 +86,19 @@ pub const PALETTE: [Color; 6] = [
 impl RshperApp {
     pub(crate) fn toggle_symbology_editor(&mut self, cx: &mut Context<Self>) {
         self.symbology_editor.open = !self.symbology_editor.open;
-        if self.symbology_editor.open && self.symbology_editor.attribute.is_none() {
-            self.symbology_editor.attribute = self
+        if self.symbology_editor.open
+            && let Some(default_attribute) = self
                 .selected_layer
                 .and_then(|id| self.map.read(cx).tree().layer(id))
                 .map(attributes)
-                .and_then(|attributes| attributes.first().cloned());
+                .and_then(|attributes| attributes.first().cloned())
+        {
+            for tab in SymbologyTab::ALL {
+                self.symbology_editor
+                    .attributes
+                    .entry(tab)
+                    .or_insert_with(|| default_attribute.clone());
+            }
         }
         cx.notify();
     }
@@ -142,6 +151,7 @@ impl RshperApp {
                             .child("Hide")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.symbology_editor.open = false;
+                                this.symbology_editor.attribute_dropdown = None;
                                 cx.notify();
                             })),
                     ),
@@ -163,6 +173,9 @@ impl RshperApp {
                             cx.listener(move |this, _, _, cx| {
                                 if checked {
                                     this.symbology_editor.enabled.remove(&tab);
+                                    if this.symbology_editor.attribute_dropdown == Some(tab) {
+                                        this.symbology_editor.attribute_dropdown = None;
+                                    }
                                 } else {
                                     this.symbology_editor.enabled.insert(tab);
                                 }
@@ -235,6 +248,21 @@ impl RshperApp {
         tab: SymbologyTab,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let attribute_is_valid = self
+            .symbology_editor
+            .attributes
+            .get(&tab)
+            .map(|attribute| fields.contains(attribute))
+            .unwrap_or(false);
+        if !attribute_is_valid {
+            if let Some(default_attribute) = fields.first() {
+                self.symbology_editor
+                    .attributes
+                    .insert(tab, default_attribute.clone());
+            } else {
+                self.symbology_editor.attributes.remove(&tab);
+            }
+        }
         let method = self.symbology_editor.method;
         let mapping = div()
             .flex()
@@ -252,25 +280,80 @@ impl RshperApp {
                     }),
                 )
             }));
+        let selected_attribute = self.symbology_editor.attributes.get(&tab).cloned();
+        let dropdown_open = self.symbology_editor.attribute_dropdown == Some(tab);
+        let options = dropdown_open.then(|| {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .rounded_sm()
+                .border_1()
+                .border_color(BORDER)
+                .bg(TOOLBAR)
+                .children(fields.iter().cloned().map(|field| {
+                    let selected = selected_attribute.as_deref() == Some(field.as_str());
+                    let selector = format!("{}-attribute-{field}", tab.label());
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(|| selector)
+                        .w_full()
+                        .px_1()
+                        .py_0()
+                        .text_xs()
+                        .bg(if selected { SELECTED } else { TOOLBAR })
+                        .hover(|style| style.bg(HOVER))
+                        .child(field.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.symbology_editor.tab = tab;
+                            this.symbology_editor.attributes.insert(tab, field.clone());
+                            this.symbology_editor.attribute_dropdown = None;
+                            this.apply_symbology_mapping(cx);
+                        }))
+                }))
+                .into_any()
+        });
         let attributes = div()
             .flex()
-            .flex_wrap()
+            .flex_col()
             .gap_1()
-            .children(fields.iter().cloned().map(|field| {
-                let selected = self.symbology_editor.attribute.as_deref() == Some(field.as_str());
-                let selector = format!("{}-attribute-{field}", tab.label());
-                let label = field.clone();
-                editor_button(
-                    &label,
-                    &selector,
-                    selected,
-                    cx.listener(move |this, _, _, cx| {
-                        this.symbology_editor.tab = tab;
-                        this.symbology_editor.attribute = Some(field.clone());
-                        this.apply_symbology_mapping(cx);
-                    }),
-                )
-            }));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(section_label("Attribute"))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "{}-attribute-select",
+                                tab.label()
+                            )))
+                            .debug_selector(|| format!("{}-attribute-select", tab.label()))
+                            .flex_1()
+                            .min_w_0()
+                            .h_6()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(BORDER)
+                            .bg(TOOLBAR)
+                            .text_xs()
+                            .hover(|style| style.bg(HOVER))
+                            .child(selected_attribute.unwrap_or_else(|| "None".into()))
+                            .child(if dropdown_open { "▴" } else { "▾" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.symbology_editor.tab = tab;
+                                this.symbology_editor.attribute_dropdown =
+                                    if dropdown_open { None } else { Some(tab) };
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(options);
         let controls = match tab {
             SymbologyTab::Fill | SymbologyTab::Color => self.render_color_controls(id, tab, cx),
             SymbologyTab::Size => div()
@@ -519,7 +602,7 @@ impl RshperApp {
         };
         let method = self.symbology_editor.method;
         let tab = self.symbology_editor.tab;
-        let Some(attribute) = self.symbology_editor.attribute.clone() else {
+        let Some(attribute) = self.symbology_editor.attributes.get(&tab).cloned() else {
             return;
         };
         let base =

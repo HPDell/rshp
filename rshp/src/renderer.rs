@@ -1,5 +1,6 @@
 use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc, sync::Arc};
 
+use gdal::vector::ToGdal;
 use geo_types::{Coord, Geometry, LineString, Polygon};
 use gpui::{
     App, Bounds, Corners, FillOptions, FillRule, Image, ImageFormat, PathBuilder, PathStyle,
@@ -8,32 +9,47 @@ use gpui::{
 use lyon::tessellation::{LineCap, LineJoin};
 
 use crate::{
-    Feature, MapBounds, Viewport,
+    Feature, LayerId, MapBounds, Viewport,
     symbology::{Color, FillPattern, LayerSymbology, LineEnd, LineType, PointShape, SymbolValue},
 };
 
 pub(crate) type ImageCache = Rc<RefCell<BTreeMap<PathBuf, Arc<RenderImage>>>>;
+const SIMPLIFICATION_STEPS_PER_OCTAVE: i32 = 16;
+pub(crate) type SimplificationCache =
+    Rc<RefCell<BTreeMap<LayerId, (i32, Arc<Vec<Geometry<f64>>>)>>>;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_layer(
+    layer_id: LayerId,
     features: &[Feature],
     visible: MapBounds,
     symbology: &LayerSymbology,
     viewport: Viewport,
     bounds: Bounds<Pixels>,
     images: ImageCache,
+    simplifications: SimplificationCache,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let geometries = simplified_geometries(layer_id, features, viewport, simplifications);
     if let Some(style) = StaticStyle::new(symbology)
-        && paint_static_layer(features, visible, &style, viewport, bounds, window)
+        && paint_static_layer(
+            features,
+            &geometries,
+            visible,
+            &style,
+            viewport,
+            bounds,
+            window,
+        )
     {
         return;
     }
-    for feature in features {
+    for (index, feature) in features.iter().enumerate() {
         if feature.bounds.intersects(visible) {
             paint_feature(
                 feature,
+                &geometries[index],
                 symbology,
                 viewport,
                 bounds,
@@ -43,6 +59,48 @@ pub(crate) fn paint_layer(
             );
         }
     }
+}
+
+fn simplified_geometries(
+    layer_id: LayerId,
+    features: &[Feature],
+    viewport: Viewport,
+    cache: SimplificationCache,
+) -> Arc<Vec<Geometry<f64>>> {
+    let (level, tolerance) = simplification_tolerance(viewport.pixels_per_unit);
+    if let Some((cached_level, geometries)) = cache.borrow().get(&layer_id)
+        && *cached_level == level
+    {
+        return Arc::clone(geometries);
+    }
+    let geometries = Arc::new(
+        features
+            .iter()
+            .map(|feature| simplify_geometry(&feature.geometry, tolerance))
+            .collect::<Vec<_>>(),
+    );
+    cache
+        .borrow_mut()
+        .insert(layer_id, (level, Arc::clone(&geometries)));
+    geometries
+}
+
+fn simplification_tolerance(pixels_per_unit: f64) -> (i32, f64) {
+    let level = (-pixels_per_unit.log2() * SIMPLIFICATION_STEPS_PER_OCTAVE as f64).floor() as i32;
+    let tolerance = 2.0f64.powf(level as f64 / SIMPLIFICATION_STEPS_PER_OCTAVE as f64);
+    (level, tolerance)
+}
+
+fn simplify_geometry(geometry: &Geometry<f64>, tolerance: f64) -> Geometry<f64> {
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return geometry.clone();
+    }
+    geometry
+        .to_gdal()
+        .ok()
+        .and_then(|geometry| geometry.simplify_preserve_topology(tolerance).ok())
+        .and_then(|geometry| Geometry::try_from(&geometry).ok())
+        .unwrap_or_else(|| geometry.clone())
 }
 
 #[derive(Clone, Copy)]
@@ -109,69 +167,134 @@ impl StaticStyle {
     }
 }
 
+const MAX_STATIC_BATCH_VERTICES: usize = 4096;
+
+struct StaticBatch {
+    point_fill: PathBuilder,
+    point_stroke: PathBuilder,
+    line_stroke: PathBuilder,
+    polygon_fill: PathBuilder,
+    polygon_stroke: PathBuilder,
+    vertices: usize,
+}
+
+impl StaticBatch {
+    fn new(style: &StaticStyle) -> Self {
+        Self {
+            point_fill: PathBuilder::fill().with_style(PathStyle::Fill(
+                FillOptions::default().with_fill_rule(FillRule::NonZero),
+            )),
+            point_stroke: stroke_builder(
+                style.point_lwd,
+                LineType::Solid,
+                style.linejoin,
+                style.lineend,
+            ),
+            line_stroke: stroke_builder(
+                style.line_lwd,
+                LineType::Solid,
+                style.linejoin,
+                style.lineend,
+            ),
+            polygon_fill: PathBuilder::fill(),
+            polygon_stroke: stroke_builder(
+                style.polygon_lwd,
+                LineType::Solid,
+                style.linejoin,
+                style.lineend,
+            ),
+            vertices: 0,
+        }
+    }
+
+    fn needs_flush(&self, additional_vertices: usize) -> bool {
+        self.vertices > 0
+            && self.vertices.saturating_add(additional_vertices) > MAX_STATIC_BATCH_VERTICES
+    }
+
+    fn paint(&mut self, style: &StaticStyle, window: &mut Window) {
+        let batch = std::mem::replace(self, Self::new(style));
+        if let Ok(path) = batch.point_fill.build() {
+            window.paint_path(path, style.point_fill.gpui(style.point_fill_alpha));
+        }
+        if let Ok(path) = batch.point_stroke.build() {
+            window.paint_path(path, style.point_col.gpui(style.point_col_alpha));
+        }
+        if let Ok(path) = batch.line_stroke.build() {
+            window.paint_path(path, style.line_col.gpui(style.line_alpha));
+        }
+        if let Ok(path) = batch.polygon_fill.build() {
+            window.paint_path(path, style.polygon_fill.gpui(style.polygon_fill_alpha));
+        }
+        if let Ok(path) = batch.polygon_stroke.build() {
+            window.paint_path(path, style.polygon_col.gpui(style.polygon_col_alpha));
+        }
+    }
+}
+
 fn paint_static_layer(
     features: &[Feature],
+    geometries: &[Geometry<f64>],
     visible: MapBounds,
     style: &StaticStyle,
     viewport: Viewport,
     bounds: Bounds<Pixels>,
     window: &mut Window,
 ) -> bool {
-    let mut point_fill = PathBuilder::fill().with_style(PathStyle::Fill(
-        FillOptions::default().with_fill_rule(FillRule::NonZero),
-    ));
-    let mut point_stroke = stroke_builder(
-        style.point_lwd,
-        LineType::Solid,
-        style.linejoin,
-        style.lineend,
-    );
-    let mut line_stroke = stroke_builder(
-        style.line_lwd,
-        LineType::Solid,
-        style.linejoin,
-        style.lineend,
-    );
-    let mut polygon_fill = PathBuilder::fill();
-    let mut polygon_stroke = stroke_builder(
-        style.polygon_lwd,
-        LineType::Solid,
-        style.linejoin,
-        style.lineend,
-    );
-    for feature in features {
-        if feature.bounds.intersects(visible)
-            && !add_static_geometry(
-                &feature.geometry,
-                style,
-                viewport,
-                bounds,
-                &mut point_fill,
-                &mut point_stroke,
-                &mut line_stroke,
-                &mut polygon_fill,
-                &mut polygon_stroke,
-            )
-        {
+    let mut batch = StaticBatch::new(style);
+    for (index, feature) in features.iter().enumerate() {
+        if !feature.bounds.intersects(visible) {
+            continue;
+        }
+        let geometry = &geometries[index];
+        let vertices = geometry_vertex_count(geometry);
+        if batch.needs_flush(vertices) {
+            batch.paint(style, window);
+        }
+        if !add_static_geometry(
+            geometry,
+            style,
+            viewport,
+            bounds,
+            &mut batch.point_fill,
+            &mut batch.point_stroke,
+            &mut batch.line_stroke,
+            &mut batch.polygon_fill,
+            &mut batch.polygon_stroke,
+        ) {
             return false;
         }
+        batch.vertices = batch.vertices.saturating_add(vertices);
     }
-    if let Ok(path) = point_fill.build() {
-        window.paint_path(path, style.point_fill.gpui(style.point_fill_alpha));
-    }
-    if let Ok(path) = point_stroke.build() {
-        window.paint_path(path, style.point_col.gpui(style.point_col_alpha));
-    }
-    if let Ok(path) = line_stroke.build() {
-        window.paint_path(path, style.line_col.gpui(style.line_alpha));
-    }
-    if let Ok(path) = polygon_fill.build() {
-        window.paint_path(path, style.polygon_fill.gpui(style.polygon_fill_alpha));
-    }
-    if let Ok(path) = polygon_stroke.build() {
-        window.paint_path(path, style.polygon_col.gpui(style.polygon_col_alpha));
-    }
+    batch.paint(style, window);
     true
+}
+
+fn geometry_vertex_count(geometry: &Geometry<f64>) -> usize {
+    fn line_string_len(line: &LineString<f64>) -> usize {
+        line.0.len()
+    }
+    fn polygon_len(polygon: &Polygon<f64>) -> usize {
+        std::iter::once(polygon.exterior())
+            .chain(polygon.interiors())
+            .map(line_string_len)
+            .sum()
+    }
+
+    match geometry {
+        Geometry::Point(_) => 1,
+        Geometry::Line(_) => 2,
+        Geometry::Rect(_) => 5,
+        Geometry::Triangle(_) => 4,
+        Geometry::MultiPoint(points) => points.0.len(),
+        Geometry::LineString(line) => line_string_len(line),
+        Geometry::MultiLineString(lines) => lines.0.iter().map(line_string_len).sum(),
+        Geometry::Polygon(polygon) => polygon_len(polygon),
+        Geometry::MultiPolygon(polygons) => polygons.0.iter().map(polygon_len).sum(),
+        Geometry::GeometryCollection(collection) => {
+            collection.0.iter().map(geometry_vertex_count).sum()
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,8 +408,10 @@ fn add_static_polygon(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_feature(
     feature: &Feature,
+    geometry: &Geometry<f64>,
     symbology: &LayerSymbology,
     viewport: Viewport,
     bounds: Bounds<Pixels>,
@@ -295,14 +420,7 @@ pub(crate) fn paint_feature(
     cx: &mut App,
 ) {
     paint_geometry(
-        &feature.geometry,
-        feature,
-        symbology,
-        viewport,
-        bounds,
-        images,
-        window,
-        cx,
+        geometry, feature, symbology, viewport, bounds, images, window, cx,
     );
 }
 
@@ -902,4 +1020,59 @@ fn add_ring(
 
 fn fallback_color() -> crate::symbology::Color {
     crate::symbology::Color::new(0x25, 0x63, 0xeb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geo_types::{LineString, Polygon};
+
+    #[test]
+    fn static_batches_flush_before_exceeding_the_vertex_budget() {
+        let style = StaticStyle::new(&LayerSymbology::new(Color::new(0x25, 0x63, 0xeb))).unwrap();
+        let mut batch = StaticBatch::new(&style);
+        assert!(!batch.needs_flush(MAX_STATIC_BATCH_VERTICES + 1));
+
+        batch.vertices = MAX_STATIC_BATCH_VERTICES - 100;
+        assert!(!batch.needs_flush(100));
+        assert!(batch.needs_flush(101));
+    }
+
+    #[test]
+    fn simplification_tolerance_does_not_exceed_one_screen_pixel() {
+        for scale in [0.01, 1.0, 1.1, 100.0] {
+            let (_, tolerance) = simplification_tolerance(scale);
+            assert!(tolerance <= 1.0 / scale);
+            assert!(tolerance > 0.5 / scale);
+        }
+    }
+
+    #[test]
+    fn gdal_simplification_removes_subpixel_vertices() {
+        let geometry = Geometry::LineString(LineString::from(vec![
+            (0.0, 0.0),
+            (0.1, 0.01),
+            (0.2, -0.01),
+            (10.0, 0.0),
+        ]));
+        let simplified = simplify_geometry(&geometry, 0.5);
+        let Geometry::LineString(line) = simplified else {
+            panic!("simplification changed the geometry type");
+        };
+        assert_eq!(line.0.len(), 2);
+    }
+
+    #[test]
+    fn geometry_vertex_count_includes_all_polygon_rings() {
+        let polygon = Polygon::new(
+            LineString::from(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)]),
+            vec![LineString::from(vec![
+                (0.2, 0.2),
+                (0.3, 0.2),
+                (0.3, 0.3),
+                (0.2, 0.2),
+            ])],
+        );
+        assert_eq!(geometry_vertex_count(&Geometry::Polygon(polygon)), 8);
+    }
 }

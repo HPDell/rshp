@@ -38,7 +38,7 @@
 - `Alpha`：填充与边界透明度。
 - `Pattern`：面图案颜色、大小和密度。
 
-每种映射可直接选择属性字段。图片图标通过 `Image...` 文件选择器加载。
+每种映射通过下拉框选择属性字段；`Fill`、`Color`、`Size`、`Shape/Lty`、`Alpha` 和 `Pattern` 分别保存各自字段，互不影响。图片图标通过 `Image...` 文件选择器加载。
 
 ![rshper 符号编辑器](docs/images/symbology.png)
 
