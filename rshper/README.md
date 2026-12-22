@@ -9,13 +9,15 @@
 ## 功能
 
 - 通过系统文件选择器或命令行打开 Shapefile、GeoJSON、GeoPackage 等文件。
+- 菜单栏采用 `File`、`View`、`Help` 下拉结构，集中提供文件、面板、坐标系和关于操作。
+- `File > Open Recent` 记录最近成功打开的 8 个文件，可直接再次打开；记录保存在 `$XDG_CONFIG_HOME/rshper/recent-files`，未设置该变量时保存在 `~/.config/rshper/recent-files`。
 - 支持系统或应用自绘标题栏，提供最小化、最大化、关闭、拖动和窗口大小调整；Wayland 使用自绘装饰，X11 使用系统装饰。
 - GeoPackage 多图层全部加载，默认只显示第一个图层，不创建业务图层组。
 - 图层树显示图层组层级，复选框指示实际可见状态，图层组支持展开和折叠。
-- `Layers` 菜单或面板上的 `Hide` 可隐藏整个图层树，需要时可再次展开；无文件或单图层时默认隐藏，多图层文件自动展开。
+- `View > Layers` 或面板上的 `Hide` 可隐藏整个图层树，需要时可再次展开；无文件或单图层时默认隐藏，多图层文件自动展开。
 - 属性表默认折叠。
 - 属性表显示 FID 和全部字段，点击图层名称打开，支持空值、数字、列表字段、双向滚动和分页。
-- 属性表可通过 `Attributes` 菜单展开或隐藏，也可使用面板上的 `Hide` 收起。
+- 属性表可通过 `View > Attributes` 展开或隐藏，也可使用面板上的 `Hide` 收起。
 - 地图支持平移、滚轮缩放和 Fit；右下角提供 `+`、`-`、`Fit` 三个浮动按钮。
 - `Symbology`：地图右侧紧凑符号面板，按要素勾选并折叠参数分区。
 - 首次打开文件时采用第一个图层的 CRS，后续文件沿用当前显示 CRS。
@@ -23,7 +25,7 @@
 
 ## 符号编辑
 
-点击 `Symbology` 打开地图右侧的紧凑符号面板：
+点击 `View > Symbology` 打开地图右侧的紧凑符号面板：
 
 - 顶部复选框选择要显示的可视化要素。
 - 参数按 `Fill`、`Color`、`Size`、`Shape/Lty`、`Alpha`、`Pattern` 顺序排列，每组可独立展开或折叠。
@@ -62,7 +64,9 @@ cargo run -p rshper
 cargo run -p rshper -- rshp/examples/data/demo.geojson
 ```
 
-点击 `CRS` 打开居中浮动的命令面板式坐标系选择器，输入编码、名称、地区或投影方法进行搜索，使用 `Previous` 和 `Next` 翻页，按 `Esc` 关闭。
+使用 `File > Open` 选择文件，或使用 `File > Open Recent` 展开最近文件列表；`File > Quit` 退出应用。`View` 菜单控制图层树、属性表和符号面板，并打开 CRS 选择器。`Help > About` 显示版本、技术栈和仓库地址，About 弹窗可按 `Esc` 关闭。
+
+点击 `View > CRS` 打开居中浮动的命令面板式坐标系选择器，输入编码、名称、地区或投影方法进行搜索，使用 `Previous` 和 `Next` 翻页，按 `Esc` 关闭。
 
 ![rshper CRS 命令面板](docs/images/crs-palette.png)
 

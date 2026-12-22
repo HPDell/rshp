@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -20,9 +21,23 @@ use crate::{
 
 const CRS_PAGE_SIZE: usize = 8;
 const ATTRIBUTE_PAGE_SIZE: usize = 10;
+const MAX_RECENT_FILES: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AppMenu {
+    File,
+    View,
+    Help,
+}
 
 pub struct RshperApp {
     pub(crate) map: Entity<MapView>,
+    open_menu: Option<AppMenu>,
+    recent_files: Vec<PathBuf>,
+    recent_files_path: Option<PathBuf>,
+    recent_open: bool,
+    about_open: bool,
+    about_focus: FocusHandle,
     crs: Option<CrsInfo>,
     crs_database: CrsDatabase,
     crs_picker_open: bool,
@@ -42,6 +57,14 @@ pub struct RshperApp {
 
 impl RshperApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        Self::with_recent_files_path(cx, recent_files_path())
+    }
+
+    fn with_recent_files_path(cx: &mut Context<Self>, recent_files_path: Option<PathBuf>) -> Self {
+        let recent_files = recent_files_path
+            .as_deref()
+            .map(load_recent_files)
+            .unwrap_or_default();
         let (crs_database, error) = match CrsDatabase::load() {
             Ok(database) => (database, None),
             Err(error) => (CrsDatabase::default(), Some(error.to_string())),
@@ -54,6 +77,12 @@ impl RshperApp {
         });
         Self {
             map,
+            open_menu: None,
+            recent_files,
+            recent_files_path,
+            recent_open: false,
+            about_open: false,
+            about_focus: cx.focus_handle(),
             crs: None,
             crs_database,
             crs_picker_open: false,
@@ -130,6 +159,12 @@ impl RshperApp {
         self.collapsed_groups.clear();
         self.map.update(cx, |map, cx| map.set_tree(tree, cx));
         self.crs = Some(selected_crs);
+        self.recent_files.retain(|recent| recent != path);
+        self.recent_files.insert(0, path.to_path_buf());
+        self.recent_files.truncate(MAX_RECENT_FILES);
+        if let Some(store) = &self.recent_files_path {
+            save_recent_files(store, &self.recent_files);
+        }
         self.current_file = Some(path.to_path_buf());
         self.loading = false;
         self.error = None;
@@ -768,11 +803,6 @@ impl RshperApp {
 
 impl Render for RshperApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let crs_label = self
-            .crs
-            .as_ref()
-            .map(|crs| crs.label.clone())
-            .unwrap_or_else(|| "Not set".into());
         let status = if self.loading {
             "Loading vector data...".into()
         } else {
@@ -788,6 +818,14 @@ impl Render for RshperApp {
         } else {
             None
         };
+        let menu_top = if titlebar.is_some() {
+            px(64.0)
+        } else {
+            px(32.0)
+        };
+        let menu_dropdown = self
+            .open_menu
+            .map(|menu| self.render_dropdown(menu, menu_top, cx));
         if self.crs_picker_open {
             self.crs_focus.focus(window);
         }
@@ -810,6 +848,12 @@ impl Render for RshperApp {
         } else {
             None
         };
+        let about = if self.about_open {
+            self.about_focus.focus(window);
+            Some(render_about(cx, &self.about_focus.clone()))
+        } else {
+            None
+        };
         let attributes = if self.attributes_open {
             Some(self.render_attributes(cx))
         } else {
@@ -828,39 +872,17 @@ impl Render for RshperApp {
             .size_full()
             .bg(BACKGROUND)
             .text_color(TEXT)
-            .children(titlebar)
-            .child(
-                div()
-                    .h_8()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .border_b_1()
-                    .border_color(BORDER)
-                    .bg(TOOLBAR)
-                    .child(menu_button("Open", cx, |this, cx| this.prompt_open(cx)))
-                    .child(menu_button("Quit", cx, |_, cx| cx.quit()))
-                    .child(menu_button("Layers", cx, |this, cx| {
-                        this.toggle_layers_panel(cx)
-                    }))
-                    .child(menu_button("Symbology", cx, |this, cx| {
-                        this.toggle_symbology_editor(cx)
-                    }))
-                    .child(menu_button("Attributes", cx, |this, cx| {
-                        this.toggle_attributes(cx)
-                    }))
-                    .child(menu_button("CRS", cx, |this, cx| this.open_crs_picker(cx)))
-                    .child(
-                        div()
-                            .pl_2()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(crs_label),
-                    ),
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.open_menu.take().is_some() {
+                        this.recent_open = false;
+                        cx.notify();
+                    }
+                }),
             )
+            .children(titlebar)
+            .child(self.render_menu_bar(cx))
             .child(
                 div()
                     .flex()
@@ -886,7 +908,302 @@ impl Render for RshperApp {
                     .child(status),
             )
             .children(crs_picker)
+            .children(about)
+            .children(menu_dropdown)
     }
+}
+
+impl RshperApp {
+    fn render_menu_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .relative()
+            .h_8()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .border_b_1()
+            .border_color(BORDER)
+            .bg(TOOLBAR)
+            .child(self.top_menu_button(AppMenu::File, cx))
+            .child(self.top_menu_button(AppMenu::View, cx))
+            .child(self.top_menu_button(AppMenu::Help, cx))
+            .child(
+                div()
+                    .pl_2()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(
+                        self.crs
+                            .as_ref()
+                            .map(|crs| crs.label.clone())
+                            .unwrap_or_else(|| "Not set".into()),
+                    ),
+            )
+            .into_any()
+    }
+
+    fn top_menu_button(&mut self, menu: AppMenu, cx: &mut Context<Self>) -> AnyElement {
+        let label = match menu {
+            AppMenu::File => "File",
+            AppMenu::View => "View",
+            AppMenu::Help => "Help",
+        };
+        div()
+            .id(SharedString::from(format!("menu-{label}")))
+            .debug_selector(|| format!("menu-{label}"))
+            .px_2()
+            .py_0()
+            .rounded_sm()
+            .text_xs()
+            .bg(if self.open_menu == Some(menu) {
+                SELECTED
+            } else {
+                TOOLBAR
+            })
+            .hover(|style| style.bg(HOVER))
+            .child(label)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_menu = (this.open_menu != Some(menu)).then_some(menu);
+                this.recent_open = false;
+                cx.notify();
+            }))
+            .into_any()
+    }
+
+    fn render_dropdown(
+        &mut self,
+        menu: AppMenu,
+        top: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let left = match menu {
+            AppMenu::File => px(0.0),
+            AppMenu::View => px(48.0),
+            AppMenu::Help => px(96.0),
+        };
+        let dropdown = div()
+            .absolute()
+            .top(top)
+            .left(left)
+            .w_64()
+            .flex()
+            .flex_col()
+            .rounded_sm()
+            .border_1()
+            .border_color(BORDER)
+            .shadow_lg()
+            .bg(TOOLBAR)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        match menu {
+            AppMenu::File => dropdown
+                .child(menu_item(
+                    "Open",
+                    "file-open",
+                    cx.listener(|this, _, _, cx| {
+                        this.open_menu = None;
+                        this.prompt_open(cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "Open Recent",
+                    "file-recent",
+                    cx.listener(|this, _, _, cx| {
+                        this.recent_open = !this.recent_open;
+                        cx.notify();
+                    }),
+                ))
+                .children(if self.recent_open {
+                    let mut items = self
+                        .recent_files
+                        .clone()
+                        .into_iter()
+                        .map(|path| {
+                            let label = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_string();
+                            div()
+                                .id(SharedString::from(format!("recent-{}", path.display())))
+                                .debug_selector(|| format!("recent-{}", path.display()))
+                                .px_2()
+                                .py_0()
+                                .pl_6()
+                                .text_xs()
+                                .hover(|style| style.bg(HOVER))
+                                .child(label)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(MUTED)
+                                        .child(path.display().to_string()),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_menu = None;
+                                    this.recent_open = false;
+                                    this.open_async(path.clone(), cx);
+                                }))
+                                .into_any()
+                        })
+                        .collect::<Vec<_>>();
+                    if items.is_empty() {
+                        items.push(
+                            div()
+                                .px_2()
+                                .pl_6()
+                                .text_xs()
+                                .text_color(MUTED)
+                                .child("No recent files")
+                                .into_any(),
+                        );
+                    }
+                    items
+                } else {
+                    Vec::new()
+                })
+                .child(menu_separator())
+                .child(menu_item(
+                    "Quit",
+                    "file-quit",
+                    cx.listener(|_, _, _, cx| cx.quit()),
+                )),
+            AppMenu::View => dropdown
+                .child(menu_item(
+                    "Layers",
+                    "menu-Layers",
+                    cx.listener(|this, _, _, cx| {
+                        this.open_menu = None;
+                        this.toggle_layers_panel(cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "Attributes",
+                    "menu-Attributes",
+                    cx.listener(|this, _, _, cx| {
+                        this.open_menu = None;
+                        this.toggle_attributes(cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "Symbology",
+                    "menu-Symbology",
+                    cx.listener(|this, _, _, cx| {
+                        this.open_menu = None;
+                        this.toggle_symbology_editor(cx);
+                    }),
+                ))
+                .child(menu_separator())
+                .child(menu_item(
+                    "CRS",
+                    "menu-CRS",
+                    cx.listener(|this, _, _, cx| {
+                        this.open_menu = None;
+                        this.open_crs_picker(cx);
+                    }),
+                )),
+            AppMenu::Help => dropdown.child(menu_item(
+                "About",
+                "help-about",
+                cx.listener(|this, _, _, cx| {
+                    this.open_menu = None;
+                    this.about_open = true;
+                    cx.notify();
+                }),
+            )),
+        }
+        .into_any()
+    }
+}
+
+fn menu_item(
+    label: &'static str,
+    selector: &'static str,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(selector)
+        .debug_selector(|| selector.into())
+        .px_2()
+        .py_0()
+        .text_xs()
+        .hover(|style| style.bg(HOVER))
+        .child(label)
+        .on_click(on_click)
+        .into_any()
+}
+
+fn menu_separator() -> AnyElement {
+    div()
+        .h_px()
+        .border_b_1()
+        .border_color(BORDER_VARIANT)
+        .into_any()
+}
+
+fn render_about(cx: &mut Context<RshperApp>, focus: &FocusHandle) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x00000033))
+        .id("about-backdrop")
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.about_open = false;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .w(px(420.0))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(BORDER)
+                .bg(TOOLBAR)
+                .p_4()
+                .shadow_lg()
+                .track_focus(focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.about_open = false;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("rshper"),
+                )
+                .child(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                .child("A fast vector data viewer built with Rust and GPUI.")
+                .child("GDAL / GEOS / PROJ / rshp")
+                .child("https://github.com/HPDell/rshp")
+                .child(
+                    div()
+                        .id("about-close")
+                        .debug_selector(|| "about-close".into())
+                        .px_2()
+                        .py_0()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(BORDER)
+                        .child("Close")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.about_open = false;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .into_any()
 }
 
 fn render_titlebar(window: &Window) -> impl IntoElement + use<> {
@@ -981,24 +1298,39 @@ where
         .on_click(on_click)
 }
 
-fn menu_button<F>(
-    label: &'static str,
-    cx: &mut Context<RshperApp>,
-    on_click: F,
-) -> impl IntoElement + use<F>
-where
-    F: Fn(&mut RshperApp, &mut Context<RshperApp>) + 'static,
-{
-    div()
-        .id(SharedString::from(format!("menu-{label}")))
-        .debug_selector(|| format!("menu-{label}"))
-        .px_2()
-        .py_0()
-        .rounded_sm()
-        .text_xs()
-        .hover(|style| style.bg(HOVER))
-        .child(label)
-        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+fn recent_files_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .map(|config| config.join("rshper").join("recent-files"))
+}
+
+fn load_recent_files(path: &Path) -> Vec<PathBuf> {
+    fs::read_to_string(path)
+        .map(|contents| {
+            contents
+                .lines()
+                .filter(|line| !line.is_empty())
+                .take(MAX_RECENT_FILES)
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_recent_files(path: &Path, recent_files: &[PathBuf]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let contents = recent_files
+        .iter()
+        .map(|path| path.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = fs::write(path, contents);
 }
 
 fn load_dataset(
@@ -1080,7 +1412,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");
         let (view, cx) = cx.add_window_view(|_, cx| {
-            let mut app = RshperApp::new(cx);
+            let mut app = RshperApp::with_recent_files_path(cx, None);
             app.open_and_report(path, cx);
             app
         });
@@ -1089,6 +1421,8 @@ mod tests {
             "EPSG:4326"
         );
 
+        let view_menu = cx.debug_bounds("menu-View").expect("View menu");
+        cx.simulate_click(view_menu.center(), Default::default());
         let layers_menu = cx.debug_bounds("menu-Layers").expect("layers menu");
         cx.simulate_click(layers_menu.center(), Default::default());
         let layer = cx.debug_bounds("layer-1").expect("layer button");
@@ -1103,6 +1437,8 @@ mod tests {
             1
         );
 
+        let view_menu = cx.debug_bounds("menu-View").expect("View menu");
+        cx.simulate_click(view_menu.center(), Default::default());
         let menu = cx.debug_bounds("menu-CRS").expect("CRS menu");
         cx.simulate_click(menu.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).crs_picker_open));
@@ -1136,6 +1472,8 @@ mod tests {
             }),
             "EPSG:3857"
         );
+        let view_menu = cx.debug_bounds("menu-View").expect("View menu");
+        cx.simulate_click(view_menu.center(), Default::default());
         cx.simulate_click(menu.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).crs_picker_open));
         cx.simulate_keystrokes("escape");
@@ -1147,11 +1485,13 @@ mod tests {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../rshp/examples/data/attributes.geojson");
         let (view, cx) = cx.add_window_view(|_, cx| {
-            let mut app = RshperApp::new(cx);
+            let mut app = RshperApp::with_recent_files_path(cx, None);
             app.open_and_report(path, cx);
             app
         });
 
+        let view_menu = cx.debug_bounds("menu-View").expect("View menu");
+        cx.simulate_click(view_menu.center(), Default::default());
         let menu = cx.debug_bounds("menu-Attributes").expect("attributes menu");
         cx.simulate_click(menu.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).attributes_open));
@@ -1174,9 +1514,13 @@ mod tests {
             .expect("close attributes");
         cx.simulate_click(close.center(), Default::default());
         assert!(!cx.read(|cx| view.read(cx).attributes_open));
+        let view_menu = cx.debug_bounds("menu-View").expect("View menu");
+        cx.simulate_click(view_menu.center(), Default::default());
         cx.simulate_click(menu.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).attributes_open));
 
+        let view_menu = cx.debug_bounds("menu-View").expect("View menu");
+        cx.simulate_click(view_menu.center(), Default::default());
         let layers_menu = cx.debug_bounds("menu-Layers").expect("layers menu");
         cx.simulate_click(layers_menu.center(), Default::default());
         let layer = cx.debug_bounds("layer-select-1").expect("select layer");
@@ -1190,11 +1534,13 @@ mod tests {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../rshp/examples/data/attributes.geojson");
         let (view, cx) = cx.add_window_view(|_, cx| {
-            let mut app = RshperApp::new(cx);
+            let mut app = RshperApp::with_recent_files_path(cx, None);
             app.open_and_report(path, cx);
             app
         });
 
+        let view_menu = cx.debug_bounds("menu-View").expect("View menu");
+        cx.simulate_click(view_menu.center(), Default::default());
         let menu = cx.debug_bounds("menu-Symbology").expect("symbology menu");
         cx.simulate_click(menu.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).symbology_editor.open));
@@ -1286,10 +1632,86 @@ mod tests {
     }
 
     #[gpui::test]
+    fn recent_files_menu_reopens_a_file(cx: &mut TestAppContext) {
+        let demo =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");
+        let attributes = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../rshp/examples/data/attributes.geojson");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut app = RshperApp::with_recent_files_path(cx, None);
+            app.open_and_report(&attributes, cx);
+            app.open_and_report(&demo, cx);
+            app
+        });
+
+        let file_menu = cx.debug_bounds("menu-File").expect("File menu");
+        cx.simulate_click(file_menu.center(), Default::default());
+        assert!(cx.debug_bounds("file-open").is_some());
+        assert!(cx.debug_bounds("file-quit").is_some());
+        let recent_selector: &'static str =
+            Box::leak(format!("recent-{}", attributes.display()).into_boxed_str());
+        assert!(cx.debug_bounds(recent_selector).is_none());
+        let recent = cx.debug_bounds("file-recent").expect("Open Recent menu");
+        cx.simulate_click(recent.center(), Default::default());
+        let path = cx.debug_bounds(recent_selector).expect("recent file");
+        cx.simulate_click(path.center(), Default::default());
+        cx.run_until_parked();
+
+        assert_eq!(
+            cx.read(|cx| view.read(cx).current_file.clone()),
+            Some(attributes.clone())
+        );
+        assert_eq!(
+            cx.read(|cx| view.read(cx).recent_files[0].clone()),
+            attributes
+        );
+        assert!(cx.read(|cx| view.read(cx).open_menu.is_none()));
+        assert!(cx.read(|cx| view.read(cx).error.is_none()));
+    }
+
+    #[gpui::test]
+    fn about_dialog_and_outside_click_close_menus(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| RshperApp::with_recent_files_path(cx, None));
+
+        let file_menu = cx.debug_bounds("menu-File").expect("File menu");
+        cx.simulate_click(file_menu.center(), Default::default());
+        assert!(cx.read(|cx| view.read(cx).open_menu == Some(AppMenu::File)));
+        cx.simulate_click(gpui::point(px(650.0), px(400.0)), Default::default());
+        assert!(cx.read(|cx| view.read(cx).open_menu.is_none()));
+
+        let help_menu = cx.debug_bounds("menu-Help").expect("Help menu");
+        cx.simulate_click(help_menu.center(), Default::default());
+        let about = cx.debug_bounds("help-about").expect("About menu");
+        cx.simulate_click(about.center(), Default::default());
+        assert!(cx.read(|cx| view.read(cx).about_open));
+        let close = cx.debug_bounds("about-close").expect("close About");
+        cx.simulate_click(close.center(), Default::default());
+        assert!(!cx.read(|cx| view.read(cx).about_open));
+
+        let help_menu = cx.debug_bounds("menu-Help").expect("Help menu");
+        cx.simulate_click(help_menu.center(), Default::default());
+        let about = cx.debug_bounds("help-about").expect("About menu");
+        cx.simulate_click(about.center(), Default::default());
+        cx.simulate_keystrokes("escape");
+        assert!(!cx.read(|cx| view.read(cx).about_open));
+    }
+
+    #[test]
+    fn recent_files_are_saved_and_loaded() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target")
+            .join(format!("rshper-recent-files-{}", std::process::id()));
+        let files = vec![PathBuf::from("/tmp/demo.geojson")];
+        save_recent_files(&path, &files);
+        assert_eq!(load_recent_files(&path), files);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[gpui::test]
     fn async_file_loading(cx: &mut TestAppContext) {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");
-        let (view, cx) = cx.add_window_view(|_, cx| RshperApp::new(cx));
+        let (view, cx) = cx.add_window_view(|_, cx| RshperApp::with_recent_files_path(cx, None));
         view.update(cx, |app, cx| app.open_async(path, cx));
         assert!(cx.read(|cx| view.read(cx).loading));
         cx.run_until_parked();
@@ -1306,7 +1728,7 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/multi.gpkg");
         let (view, cx) = cx.add_window_view(|_, cx| {
-            let mut app = RshperApp::new(cx);
+            let mut app = RshperApp::with_recent_files_path(cx, None);
             app.open_and_report(path, cx);
             app
         });
@@ -1325,13 +1747,15 @@ mod tests {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");
         let (view, cx) = cx.add_window_view(|_, cx| {
-            let mut app = RshperApp::new(cx);
+            let mut app = RshperApp::with_recent_files_path(cx, None);
             app.open_and_report(path, cx);
             app
         });
 
         assert!(!cx.read(|cx| view.read(cx).layers_panel_open));
         assert!(!cx.read(|cx| view.read(cx).attributes_open));
+        let view_menu = cx.debug_bounds("menu-View").expect("View menu");
+        cx.simulate_click(view_menu.center(), Default::default());
         let menu = cx.debug_bounds("menu-Layers").expect("layers menu");
         cx.simulate_click(menu.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).layers_panel_open));
@@ -1339,6 +1763,8 @@ mod tests {
         let close = cx.debug_bounds("layers-close").expect("close layer tree");
         cx.simulate_click(close.center(), Default::default());
         assert!(!cx.read(|cx| view.read(cx).layers_panel_open));
+        let view_menu = cx.debug_bounds("menu-View").expect("View menu");
+        cx.simulate_click(view_menu.center(), Default::default());
         let menu = cx.debug_bounds("menu-Layers").expect("layers menu");
         cx.simulate_click(menu.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).layers_panel_open));
