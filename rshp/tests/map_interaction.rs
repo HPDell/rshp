@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
-use gpui::{MouseButton, ScrollDelta, ScrollWheelEvent, TestAppContext, point, px};
+use gpui_kit::{MouseButton, ScrollDelta, ScrollEvent, TestAppContext, point, px};
 use rshp::{MapView, VectorDataset};
 
-#[gpui::test]
+#[gpui_kit::test]
 fn pan_zoom_and_fit(cx: &mut TestAppContext) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/data/demo.geojson");
     let dataset = VectorDataset::open(path).unwrap();
@@ -26,7 +26,7 @@ fn pan_zoom_and_fit(cx: &mut TestAppContext) {
     assert!((panned.center.y - (initial.center.y + 50.0 / initial.pixels_per_unit)).abs() < 1e-6);
     assert_eq!(panned.pixels_per_unit, initial.pixels_per_unit);
 
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: point(px(400.0), px(400.0)),
         delta: ScrollDelta::Lines(point(0.0, -3.0)),
         ..Default::default()

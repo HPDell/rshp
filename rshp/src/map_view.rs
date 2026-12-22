@@ -1,8 +1,8 @@
 use std::{cell::Cell, collections::BTreeMap, path::Path, rc::Rc, sync::Arc};
 
-use gpui::{
+use gpui_kit::{
     Bounds, Context, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render,
-    ScrollDelta, ScrollWheelEvent, Window, canvas, div, prelude::*, px, rgb,
+    ScrollDelta, ScrollEvent, Window, canvas, div, prelude::*, px, rgb,
 };
 
 use crate::{
@@ -262,6 +262,7 @@ impl MapView {
         cx: &mut Context<Self>,
     ) {
         self.symbology.insert(id, symbology);
+        self.simplifications.borrow_mut().clear();
         cx.notify();
     }
 
@@ -415,7 +416,7 @@ impl Render for MapView {
                         MouseButton::Left,
                         cx.listener(|this, _, _, _| this.dragging_from = None),
                     )
-                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                         let amount = match event.delta {
                             ScrollDelta::Lines(delta) => delta.y as f64,
                             ScrollDelta::Pixels(delta) => f32::from(delta.y) as f64 / 100.0,

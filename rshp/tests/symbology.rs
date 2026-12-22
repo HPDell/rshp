@@ -56,3 +56,16 @@ fn maps_continuous_classified_and_discrete_values() {
     let missing = SymbolValue::Mapped(Scale::continuous("missing", [0.0, 1.0], [1.0, 2.0]));
     assert_eq!(missing.evaluate(feature, 9.0), 9.0);
 }
+
+#[test]
+fn continuous_curve_supports_piecewise_linear_stops() {
+    let dataset = dataset();
+    let feature = &dataset.layers[0].features[0];
+    let scale = Scale::continuous_with_curve(
+        "code",
+        [0.0, 14.0],
+        [0.0, 100.0],
+        vec![(0.0, 0.0), (0.5, 0.9), (1.0, 1.0)],
+    );
+    assert!((scale.evaluate(feature).unwrap() - 90.0).abs() < 0.001);
+}

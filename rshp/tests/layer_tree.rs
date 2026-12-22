@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use gpui::TestAppContext;
+use gpui_kit::TestAppContext;
 use rshp::{
     GroupUpdate, LayerTree, LayerTreeError, LayerTreeNode, MapView, VectorDataset, VectorLayer,
 };
@@ -102,7 +102,7 @@ fn tree_reprojects_all_layers_and_preserves_source_crs() {
     assert!((projected.min.y - original_bounds.min.y).abs() < 0.001);
 }
 
-#[gpui::test]
+#[gpui_kit::test]
 fn component_tree_interfaces(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|_, _| MapView::new(demo_dataset()));
     view.update(cx, |map, cx| {

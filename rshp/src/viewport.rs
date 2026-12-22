@@ -1,5 +1,5 @@
 use geo_types::Coord;
-use gpui::{Bounds, Pixels, Point, Size, point, px};
+use gpui_kit::{Bounds, Pixels, Point, Size, point, px};
 
 use crate::MapBounds;
 

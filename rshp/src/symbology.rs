@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
-use gpui::{Hsla, rgb};
+use gpui_kit::{Hsla, rgb};
 
 use crate::{AttributeValue, Feature};
 
@@ -83,6 +83,7 @@ pub enum Scale<T> {
         attribute: String,
         domain: [f64; 2],
         range: [T; 2],
+        curve: Vec<(f64, f64)>,
     },
     Classified {
         attribute: String,
@@ -103,6 +104,21 @@ impl<T: ScaleOutput> Scale<T> {
             attribute: attribute.into(),
             domain,
             range,
+            curve: vec![(0.0, 0.0), (1.0, 1.0)],
+        }
+    }
+
+    pub fn continuous_with_curve(
+        attribute: impl Into<String>,
+        domain: [f64; 2],
+        range: [T; 2],
+        curve: Vec<(f64, f64)>,
+    ) -> Self {
+        Self::Continuous {
+            attribute: attribute.into(),
+            domain,
+            range,
+            curve,
         }
     }
 
@@ -146,6 +162,7 @@ impl<T: ScaleOutput> Scale<T> {
                 attribute,
                 domain,
                 range,
+                curve,
             } => {
                 let value = numeric_attribute(feature, attribute)?;
                 let fraction = if domain[0] == domain[1] {
@@ -153,7 +170,7 @@ impl<T: ScaleOutput> Scale<T> {
                 } else {
                     ((value - domain[0]) / (domain[1] - domain[0])).clamp(0.0, 1.0)
                 };
-                Some(range[0].interpolate(&range[1], fraction))
+                Some(range[0].interpolate(&range[1], evaluate_curve(curve, fraction)))
             }
             Self::Classified {
                 attribute,
@@ -357,6 +374,26 @@ impl LayerSymbology {
             },
         }
     }
+}
+
+fn evaluate_curve(curve: &[(f64, f64)], value: f64) -> f64 {
+    let Some(first) = curve.first() else {
+        return value.clamp(0.0, 1.0);
+    };
+    if value <= first.0 {
+        return first.1.clamp(0.0, 1.0);
+    }
+    for window in curve.windows(2) {
+        let (left, right) = (window[0], window[1]);
+        if value <= right.0 {
+            if right.0 <= left.0 {
+                return right.1.clamp(0.0, 1.0);
+            }
+            let fraction = (value - left.0) / (right.0 - left.0);
+            return (left.1 + (right.1 - left.1) * fraction).clamp(0.0, 1.0);
+        }
+    }
+    curve.last().unwrap().1.clamp(0.0, 1.0)
 }
 
 fn numeric_attribute(feature: &Feature, name: &str) -> Option<f64> {

@@ -1,15 +1,37 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
-use gpui::{AnyElement, Context, PathPromptOptions, SharedString, Window, div, prelude::*};
+use gpui_kit::{
+    AnyElement, BorderStyle, Bounds, Context, Corners, Entity, PathBuilder, PathPromptOptions,
+    Pixels, SharedString, Subscription, Window,
+    base::IndexPath,
+    canvas,
+    component::{
+        Sizable,
+        button::{Button, ButtonVariants},
+        checkbox::Checkbox,
+        color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
+        input::{InputEvent, InputState, NumberInput},
+        select::{Select, SelectEvent, SelectItem, SelectState},
+    },
+    div, fill, point,
+    prelude::*,
+    px, quad,
+};
 use rshp::{
     AttributeValue, Feature, LayerId, VectorLayer,
     symbology::{
         Color, FillPattern, LayerSymbology, LineEnd, LineJoin, LineType, MappingMethod, PointShape,
-        Scale, SymbolValue,
+        Scale, ScaleOutput, SymbolValue,
     },
 };
 
 use crate::{app::RshperApp, theme::*};
+
+type ContinuousParts = ([f64; 2], Vec<(f64, f64)>);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum SymbologyTab {
@@ -43,12 +65,57 @@ impl SymbologyTab {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ColorSlot {
+    Constant,
+    RampStart,
+    RampEnd,
+}
+
+#[derive(Clone, Debug)]
+pub struct AttributeItem {
+    tab: SymbologyTab,
+    name: SharedString,
+}
+
+impl SelectItem for AttributeItem {
+    type Value = SharedString;
+
+    fn title(&self) -> SharedString {
+        self.name.clone()
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        let selector = format!("{}-attribute-{}", self.tab.label(), self.name);
+        Some(
+            div()
+                .debug_selector(|| selector)
+                .child(self.name.clone())
+                .into_any_element(),
+        )
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.name
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        self.name.to_lowercase().contains(&query.to_lowercase())
+    }
+}
+
 pub struct SymbologyEditor {
     pub open: bool,
     pub tab: SymbologyTab,
-    pub method: MappingMethod,
+    pub methods: BTreeMap<SymbologyTab, MappingMethod>,
+    pub class_counts: BTreeMap<SymbologyTab, usize>,
     pub attributes: BTreeMap<SymbologyTab, String>,
     pub attribute_dropdown: Option<SymbologyTab>,
+    pub attribute_selects: BTreeMap<SymbologyTab, Entity<SelectState<Vec<AttributeItem>>>>,
+    pub curve_drag: Option<(SymbologyTab, usize)>,
+    pub number_inputs: BTreeMap<(SymbologyTab, usize), Entity<InputState>>,
+    pub color_pickers: BTreeMap<(SymbologyTab, ColorSlot), Entity<ColorPickerState>>,
+    pub subscriptions: Vec<Subscription>,
     pub enabled: BTreeSet<SymbologyTab>,
     pub collapsed: BTreeSet<SymbologyTab>,
 }
@@ -58,9 +125,18 @@ impl Default for SymbologyEditor {
         Self {
             open: false,
             tab: SymbologyTab::Fill,
-            method: MappingMethod::Constant,
+            methods: SymbologyTab::ALL
+                .into_iter()
+                .map(|tab| (tab, MappingMethod::Constant))
+                .collect(),
+            class_counts: BTreeMap::new(),
             attributes: BTreeMap::new(),
             attribute_dropdown: None,
+            attribute_selects: BTreeMap::new(),
+            curve_drag: None,
+            number_inputs: BTreeMap::new(),
+            color_pickers: BTreeMap::new(),
+            subscriptions: Vec::new(),
             enabled: SymbologyTab::ALL.into_iter().collect(),
             collapsed: [
                 SymbologyTab::Size,
@@ -103,7 +179,11 @@ impl RshperApp {
         cx.notify();
     }
 
-    pub(crate) fn render_symbology_editor(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_symbology_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some((id, layer_name, fields)) = self.selected_layer.and_then(|id| {
             let layer = self.map.read(cx).tree().layer(id)?;
             Some((id, layer.name.clone(), attributes(layer)))
@@ -114,10 +194,13 @@ impl RshperApp {
                 .into_any();
         };
         let enabled = self.symbology_editor.enabled.clone();
-        let sections = SymbologyTab::ALL
+        let tabs = SymbologyTab::ALL
             .into_iter()
             .filter(|tab| enabled.contains(tab))
-            .map(|tab| self.render_symbology_section(id, &fields, tab, cx))
+            .collect::<Vec<_>>();
+        let sections = tabs
+            .into_iter()
+            .map(|tab| self.render_symbology_section(id, &fields, tab, window, cx))
             .collect::<Vec<_>>();
 
         div()
@@ -143,12 +226,11 @@ impl RshperApp {
                     .text_sm()
                     .child(format!("Symbology | {layer_name}"))
                     .child(
-                        div()
-                            .id("symbology-close")
+                        Button::new("symbology-close")
+                            .ghost()
+                            .xsmall()
+                            .label("Hide")
                             .debug_selector(|| "symbology-close".into())
-                            .text_xs()
-                            .text_color(MUTED)
-                            .child("Hide")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.symbology_editor.open = false;
                                 this.symbology_editor.attribute_dropdown = None;
@@ -170,14 +252,14 @@ impl RshperApp {
                         parameter_checkbox(
                             tab,
                             checked,
-                            cx.listener(move |this, _, _, cx| {
-                                if checked {
+                            cx.listener(move |this, checked, _, cx| {
+                                if *checked {
+                                    this.symbology_editor.enabled.insert(tab);
+                                } else {
                                     this.symbology_editor.enabled.remove(&tab);
                                     if this.symbology_editor.attribute_dropdown == Some(tab) {
                                         this.symbology_editor.attribute_dropdown = None;
                                     }
-                                } else {
-                                    this.symbology_editor.enabled.insert(tab);
                                 }
                                 cx.notify();
                             }),
@@ -200,13 +282,14 @@ impl RshperApp {
         id: LayerId,
         fields: &[String],
         tab: SymbologyTab,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self.symbology_editor.collapsed.contains(&tab);
         let content = if collapsed {
             None
         } else {
-            Some(self.render_mapping_controls(id, fields, tab, cx))
+            Some(self.render_mapping_controls(id, fields, tab, window, cx))
         };
         div()
             .flex()
@@ -214,19 +297,15 @@ impl RshperApp {
             .border_b_1()
             .border_color(BORDER_VARIANT)
             .child(
-                div()
-                    .id(SharedString::from(format!("section-{}", tab.label())))
+                Button::new(SharedString::from(format!("section-{}", tab.label())))
+                    .ghost()
+                    .xsmall()
+                    .label(format!(
+                        "{} {}",
+                        if collapsed { "+" } else { "-" },
+                        tab.label()
+                    ))
                     .debug_selector(|| format!("section-{}", tab.label()))
-                    .h_7()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_1()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .hover(|style| style.bg(HOVER))
-                    .child(if collapsed { "+" } else { "-" })
-                    .child(tab.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.symbology_editor.tab = tab;
                         if collapsed {
@@ -246,8 +325,30 @@ impl RshperApp {
         id: LayerId,
         fields: &[String],
         tab: SymbologyTab,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let method = self
+            .symbology_editor
+            .methods
+            .get(&tab)
+            .copied()
+            .unwrap_or(MappingMethod::Constant);
+        let filtered_fields = if method == MappingMethod::Constant {
+            fields.to_vec()
+        } else {
+            self.selected_layer
+                .and_then(|id| self.map.read(cx).tree().layer(id))
+                .map(|layer| match method {
+                    MappingMethod::Discrete => discrete_attributes(layer),
+                    MappingMethod::Continuous | MappingMethod::Classified => {
+                        numeric_attributes(layer)
+                    }
+                    MappingMethod::Constant => Vec::new(),
+                })
+                .unwrap_or_default()
+        };
+        let fields = filtered_fields.as_slice();
         let attribute_is_valid = self
             .symbology_editor
             .attributes
@@ -263,127 +364,77 @@ impl RshperApp {
                 self.symbology_editor.attributes.remove(&tab);
             }
         }
-        let method = self.symbology_editor.method;
-        let mapping = div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(MappingMethod::ALL.map(|mapping| {
-                editor_button(
-                    mapping.label(),
-                    &format!("{}-mapping-{}", tab.label(), mapping.label()),
-                    mapping == method,
-                    cx.listener(move |this, _, _, cx| {
-                        this.symbology_editor.tab = tab;
-                        this.symbology_editor.method = mapping;
-                        this.apply_symbology_mapping(cx);
-                    }),
-                )
-            }));
-        let selected_attribute = self.symbology_editor.attributes.get(&tab).cloned();
-        let dropdown_open = self.symbology_editor.attribute_dropdown == Some(tab);
-        let options = dropdown_open.then(|| {
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .rounded_sm()
-                .border_1()
-                .border_color(BORDER)
-                .bg(TOOLBAR)
-                .children(fields.iter().cloned().map(|field| {
-                    let selected = selected_attribute.as_deref() == Some(field.as_str());
-                    let selector = format!("{}-attribute-{field}", tab.label());
-                    div()
-                        .id(SharedString::from(selector.clone()))
-                        .debug_selector(|| selector)
-                        .w_full()
-                        .px_1()
-                        .py_0()
-                        .text_xs()
-                        .bg(if selected { SELECTED } else { TOOLBAR })
-                        .hover(|style| style.bg(HOVER))
-                        .child(field.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
+        let mapping = div().flex().flex_wrap().gap_1().children(
+            MappingMethod::ALL
+                .into_iter()
+                .filter(|mapping| {
+                    tab != SymbologyTab::Shape
+                        || matches!(mapping, MappingMethod::Constant | MappingMethod::Discrete)
+                })
+                .map(|mapping| {
+                    editor_button(
+                        mapping.label(),
+                        &format!("{}-mapping-{}", tab.label(), mapping.label()),
+                        mapping == method,
+                        cx.listener(move |this, _, _, cx| {
                             this.symbology_editor.tab = tab;
-                            this.symbology_editor.attributes.insert(tab, field.clone());
-                            this.symbology_editor.attribute_dropdown = None;
+                            this.symbology_editor.methods.insert(tab, mapping);
                             this.apply_symbology_mapping(cx);
-                        }))
-                }))
-                .into_any()
+                        }),
+                    )
+                }),
+        );
+        let selected_attribute = self.symbology_editor.attributes.get(&tab).cloned();
+        let attributes = (method != MappingMethod::Constant).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(section_label("Attribute"))
+                .child(self.attribute_select(tab, fields, selected_attribute, window, cx))
         });
-        let attributes = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
+        let attribute_for_editor = self.symbology_editor.attributes.get(&tab).cloned();
+        let controls = match method {
+            MappingMethod::Constant => match tab {
+                SymbologyTab::Fill | SymbologyTab::Color => {
+                    self.render_color_controls(id, tab, window, cx)
+                }
+                SymbologyTab::Size => div()
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap_1()
-                    .child(section_label("Attribute"))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "{}-attribute-select",
-                                tab.label()
-                            )))
-                            .debug_selector(|| format!("{}-attribute-select", tab.label()))
-                            .flex_1()
-                            .min_w_0()
-                            .h_6()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px_1()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(BORDER)
-                            .bg(TOOLBAR)
-                            .text_xs()
-                            .hover(|style| style.bg(HOVER))
-                            .child(selected_attribute.unwrap_or_else(|| "None".into()))
-                            .child(if dropdown_open { "▴" } else { "▾" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.symbology_editor.tab = tab;
-                                this.symbology_editor.attribute_dropdown =
-                                    if dropdown_open { None } else { Some(tab) };
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .children(options);
-        let controls = match tab {
-            SymbologyTab::Fill | SymbologyTab::Color => self.render_color_controls(id, tab, cx),
-            SymbologyTab::Size => div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(number_row("Point size", NumberTarget::PointSize, cx))
-                .child(number_row("Line lwd", NumberTarget::LineWidth, cx))
-                .child(number_row("Polygon lwd", NumberTarget::PolygonWidth, cx))
-                .into_any(),
-            SymbologyTab::Shape => self.render_shape_controls(cx),
-            SymbologyTab::Alpha => div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(number_row("Fill alpha", NumberTarget::FillAlpha, cx))
-                .child(number_row("Color alpha", NumberTarget::ColorAlpha, cx))
-                .into_any(),
-            SymbologyTab::Pattern => div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(self.render_color_controls(id, tab, cx))
-                .child(number_row("Pattern size", NumberTarget::PatternSize, cx))
-                .child(number_row(
-                    "Pattern density",
-                    NumberTarget::PatternDensity,
-                    cx,
-                ))
-                .into_any(),
+                    .child(number_row("Point size", NumberTarget::PointSize, cx))
+                    .child(number_row("Line lwd", NumberTarget::LineWidth, cx))
+                    .child(number_row("Polygon lwd", NumberTarget::PolygonWidth, cx))
+                    .into_any(),
+                SymbologyTab::Shape => self.render_shape_controls(cx),
+                SymbologyTab::Alpha => div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(number_row("Fill alpha", NumberTarget::FillAlpha, cx))
+                    .child(number_row("Color alpha", NumberTarget::ColorAlpha, cx))
+                    .into_any(),
+                SymbologyTab::Pattern => div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(self.render_color_controls(id, tab, window, cx))
+                    .child(number_row("Pattern size", NumberTarget::PatternSize, cx))
+                    .child(number_row(
+                        "Pattern density",
+                        NumberTarget::PatternDensity,
+                        cx,
+                    ))
+                    .into_any(),
+            },
+            MappingMethod::Continuous => self.render_continuous_editor(id, tab, window, cx),
+            MappingMethod::Classified => {
+                self.render_classified_editor(id, attribute_for_editor, tab, window, cx)
+            }
+            MappingMethod::Discrete => {
+                self.render_discrete_editor(id, attribute_for_editor, tab, cx)
+            }
         };
 
         div()
@@ -393,53 +444,764 @@ impl RshperApp {
             .px_1()
             .pb_2()
             .child(mapping)
-            .child(attributes)
+            .children(attributes)
             .child(controls)
             .into_any()
     }
 
-    fn render_color_controls(
+    fn attribute_select(
         &mut self,
-        _id: LayerId,
         tab: SymbologyTab,
+        fields: &[String],
+        selected: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let items = fields
+            .iter()
+            .map(|name| AttributeItem {
+                tab,
+                name: name.clone().into(),
+            })
+            .collect::<Vec<_>>();
+        let selected = selected.map(SharedString::from);
+        let selected_index = selected.as_ref().and_then(|selected| {
+            fields
+                .iter()
+                .position(|field| field == selected)
+                .map(|index| IndexPath::default().row(index))
+        });
+        let state = self
+            .symbology_editor
+            .attribute_selects
+            .get(&tab)
+            .cloned()
+            .unwrap_or_else(|| {
+                let state = cx.new(|cx| {
+                    SelectState::new(items.clone(), selected_index, window, cx).searchable(true)
+                });
+                let subscription = cx.subscribe_in(&state, window, move |this, _, event, _, cx| {
+                    let SelectEvent::Confirm(value) = event;
+                    this.symbology_editor.tab = tab;
+                    if let Some(value) = value {
+                        this.symbology_editor
+                            .attributes
+                            .insert(tab, value.to_string());
+                    }
+                    this.apply_symbology_mapping(cx);
+                });
+                self.symbology_editor.subscriptions.push(subscription);
+                self.symbology_editor
+                    .attribute_selects
+                    .insert(tab, state.clone());
+                state
+            });
+        state.update(cx, |state, cx| {
+            state.set_items(items, window, cx);
+            if let Some(selected) = &selected {
+                state.set_selected_value(selected, window, cx);
+            } else {
+                state.set_selected_index(None, window, cx);
+            }
+        });
+        div()
+            .debug_selector(|| format!("{}-attribute-select", tab.label()))
+            .child(
+                Select::new(&state)
+                    .small()
+                    .w_full()
+                    .accessibility_label("Attribute"),
+            )
+            .into_any_element()
+    }
+
+    fn render_continuous_editor(
+        &mut self,
+        id: LayerId,
+        tab: SymbologyTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some((domain, curve)) = self.continuous_curve(id, tab, cx) else {
+            return div().child("No continuous mapping").into_any();
+        };
+        let canvas_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
+        let layout_bounds = canvas_bounds.clone();
+        let paint_curve = curve.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_label("Curve"))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h_24()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(BORDER)
+                    .bg(EDITOR)
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                layout_bounds.set(Some(bounds));
+                            },
+                            move |bounds, _, window, _| {
+                                let mut path = PathBuilder::stroke(px(1.5));
+                                for (index, stop) in paint_curve.iter().enumerate() {
+                                    let position = curve_screen_position(bounds, *stop);
+                                    if index == 0 {
+                                        path.move_to(position);
+                                    } else {
+                                        path.line_to(position);
+                                    }
+                                }
+                                if let Ok(path) = path.build() {
+                                    window.paint_path(path, ACCENT);
+                                }
+                                for stop in &paint_curve {
+                                    let center = curve_screen_position(bounds, *stop);
+                                    let radius = px(3.0);
+                                    window.paint_quad(quad(
+                                        Bounds {
+                                            origin: point(center.x - radius, center.y - radius),
+                                            size: gpui_kit::size(radius * 2.0, radius * 2.0),
+                                        },
+                                        Corners::all(radius),
+                                        ACCENT,
+                                        px(0.0),
+                                        ACCENT,
+                                        BorderStyle::default(),
+                                    ));
+                                }
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener({
+                            let canvas_bounds = canvas_bounds.clone();
+                            move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                                let Some(bounds) = canvas_bounds.get() else {
+                                    return;
+                                };
+                                let mut curve = curve.clone();
+                                let position = curve_value_at(bounds, event.position);
+                                let nearest = curve
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, stop)| {
+                                        let distance = (stop.0 - position.0).powi(2)
+                                            + (stop.1 - position.1).powi(2);
+                                        (index, distance)
+                                    })
+                                    .min_by(|left, right| left.1.total_cmp(&right.1))
+                                    .filter(|(_, distance)| *distance < 0.01)
+                                    .map(|(index, _)| index);
+                                let index = nearest.unwrap_or_else(|| {
+                                    let index = curve
+                                        .iter()
+                                        .position(|stop| stop.0 > position.0)
+                                        .unwrap_or(curve.len());
+                                    curve.insert(index, position);
+                                    index
+                                });
+                                this.update_continuous_curve(tab, curve, cx);
+                                this.symbology_editor.curve_drag = Some((tab, index));
+                            }
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(
+                        move |this, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                            if !event.dragging() {
+                                return;
+                            }
+                            let Some(bounds) = canvas_bounds.get() else {
+                                return;
+                            };
+                            let Some((drag_tab, index)) = this.symbology_editor.curve_drag else {
+                                return;
+                            };
+                            let Some((_, mut curve)) = this.continuous_curve(id, drag_tab, cx)
+                            else {
+                                return;
+                            };
+                            if index >= curve.len() {
+                                return;
+                            }
+                            let (x, y) = curve_value_at(bounds, event.position);
+                            curve[index].0 = if index == 0 {
+                                0.0
+                            } else if index == curve.len() - 1 {
+                                1.0
+                            } else {
+                                x.clamp(curve[index - 1].0 + 0.001, curve[index + 1].0 - 0.001)
+                            };
+                            curve[index].1 = y;
+                            this.update_continuous_curve(drag_tab, curve, cx);
+                        },
+                    ))
+                    .on_mouse_up(
+                        gpui_kit::MouseButton::Left,
+                        cx.listener(|this, _, _, _| {
+                            this.symbology_editor.curve_drag = None;
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child(format!("{:.2} → {:.2}", domain[0], domain[1])),
+            )
+            .children(
+                matches!(
+                    tab,
+                    SymbologyTab::Fill | SymbologyTab::Color | SymbologyTab::Pattern
+                )
+                .then(|| self.render_ramp_controls(id, tab, window, cx)),
+            )
+            .into_any()
+    }
+
+    fn continuous_curve(
+        &self,
+        id: LayerId,
+        tab: SymbologyTab,
+        cx: &Context<Self>,
+    ) -> Option<ContinuousParts> {
+        let style = self.map.read(cx).layer_symbology(id)?;
+        match tab {
+            SymbologyTab::Fill => continuous_parts(&style.points.fill),
+            SymbologyTab::Color => continuous_parts(&style.points.col),
+            SymbologyTab::Size => continuous_parts(&style.points.size),
+            SymbologyTab::Alpha => continuous_parts(&style.points.fill_alpha),
+            SymbologyTab::Pattern => continuous_parts(&style.polygons.pattern_col),
+            SymbologyTab::Shape => None,
+        }
+    }
+
+    pub(crate) fn update_continuous_curve(
+        &mut self,
+        tab: SymbologyTab,
+        curve: Vec<(f64, f64)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_symbology(
+            |style| match tab {
+                SymbologyTab::Fill => {
+                    set_continuous_curve(&mut style.points.fill, &curve);
+                    set_continuous_curve(&mut style.polygons.fill, &curve);
+                }
+                SymbologyTab::Color => {
+                    set_continuous_curve(&mut style.points.col, &curve);
+                    set_continuous_curve(&mut style.lines.col, &curve);
+                    set_continuous_curve(&mut style.polygons.col, &curve);
+                }
+                SymbologyTab::Size => {
+                    set_continuous_curve(&mut style.points.size, &curve);
+                    set_continuous_curve(&mut style.lines.lwd, &curve);
+                    set_continuous_curve(&mut style.polygons.lwd, &curve);
+                }
+                SymbologyTab::Alpha => {
+                    set_continuous_curve(&mut style.points.fill_alpha, &curve);
+                    set_continuous_curve(&mut style.polygons.fill_alpha, &curve);
+                    set_continuous_curve(&mut style.points.col_alpha, &curve);
+                    set_continuous_curve(&mut style.lines.col_alpha, &curve);
+                    set_continuous_curve(&mut style.polygons.col_alpha, &curve);
+                }
+                SymbologyTab::Pattern => {
+                    set_continuous_curve(&mut style.polygons.pattern_col, &curve);
+                    set_continuous_curve(&mut style.polygons.pattern_size, &curve);
+                    set_continuous_curve(&mut style.polygons.pattern_density, &curve);
+                }
+                SymbologyTab::Shape => {}
+            },
+            cx,
+        );
+    }
+
+    fn render_classified_editor(
+        &mut self,
+        id: LayerId,
+        attribute: Option<String>,
+        tab: SymbologyTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(attribute) = attribute else {
+            return div().child("No numeric attribute").into_any();
+        };
+        let Some((breaks, value_count)) = self.classified_parts(id, tab, cx) else {
+            return div().child("No classified mapping").into_any();
+        };
+        let counts = self
+            .selected_layer
+            .and_then(|id| self.map.read(cx).tree().layer(id))
+            .map(|layer| histogram(layer, &attribute, value_count))
+            .unwrap_or_default();
+        let class_count = value_count;
+        let histogram_canvas = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let maximum = counts.iter().copied().max().unwrap_or(1).max(1) as f32;
+                let width = f32::from(bounds.size.width) / counts.len().max(1) as f32;
+                let height = f32::from(bounds.size.height);
+                for (index, count) in counts.iter().enumerate() {
+                    let bar_height = height * (*count as f32 / maximum);
+                    let x = f32::from(bounds.origin.x) + index as f32 * width;
+                    window.paint_quad(fill(
+                        Bounds {
+                            origin: point(px(x + 1.0), bounds.bottom_right().y - px(bar_height)),
+                            size: gpui_kit::size(px((width - 2.0).max(1.0)), px(bar_height)),
+                        },
+                        ACCENT.opacity(0.5),
+                    ));
+                }
+            },
+        )
+        .w_full()
+        .h_16()
+        .rounded_sm()
+        .border_1()
+        .border_color(BORDER)
+        .bg(EDITOR);
+        let mut intervals = Vec::new();
+        for (index, interval) in breaks.windows(2).enumerate() {
+            let label = classified_value_label(self.map.read(cx).layer_symbology(id), tab, index);
+            intervals.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().w_4().text_xs().child((index + 1).to_string()))
+                    .child(self.class_break_input(tab, index, interval[0], window, cx))
+                    .child(self.class_break_input(tab, index + 1, interval[1], window, cx))
+                    .child(editor_button(
+                        &label,
+                        &format!("{}-class-value-{index}", tab.label()),
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.cycle_classified_value(tab, index, cx);
+                        }),
+                    )),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(section_label("Classes"))
+                    .child(
+                        Button::new(format!("{}-classes-minus", tab.label()))
+                            .ghost()
+                            .xsmall()
+                            .label("-")
+                            .debug_selector(|| format!("{}-classes-minus", tab.label()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_classified_count(
+                                    tab,
+                                    class_count.saturating_sub(1).max(1),
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(class_count.to_string())
+                    .child(
+                        Button::new(format!("{}-classes-plus", tab.label()))
+                            .ghost()
+                            .xsmall()
+                            .label("+")
+                            .debug_selector(|| format!("{}-classes-plus", tab.label()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_classified_count(tab, (class_count + 1).min(12), cx);
+                            })),
+                    ),
+            )
+            .child(histogram_canvas)
+            .children(intervals)
+            .children(
+                matches!(
+                    tab,
+                    SymbologyTab::Fill | SymbologyTab::Color | SymbologyTab::Pattern
+                )
+                .then(|| self.render_ramp_controls(id, tab, window, cx)),
+            )
+            .into_any()
+    }
+
+    fn render_ramp_controls(
+        &mut self,
+        id: LayerId,
+        tab: SymbologyTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some((start, end)) = self.ramp_colors(id, tab, cx) else {
+            return div().into_any();
+        };
         div()
             .flex()
             .items_center()
             .gap_1()
-            .child(section_label("Palette"))
-            .children(PALETTE.map(|color| {
-                div()
-                    .id(SharedString::from(format!("color-{}", color.hex())))
-                    .debug_selector(|| format!("color-{}", color.hex()))
-                    .w_6()
-                    .h_6()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(MUTED)
-                    .bg(color.gpui(1.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_symbology(
-                            |style| match tab {
-                                SymbologyTab::Fill => {
-                                    style.points.fill = SymbolValue::Constant(color);
-                                    style.polygons.fill = SymbolValue::Constant(color);
-                                }
-                                SymbologyTab::Color => {
-                                    style.points.col = SymbolValue::Constant(color);
-                                    style.lines.col = SymbolValue::Constant(color);
-                                    style.polygons.col = SymbolValue::Constant(color);
-                                }
-                                SymbologyTab::Pattern => {
-                                    style.polygons.pattern_col = SymbolValue::Constant(color);
-                                }
-                                _ => {}
-                            },
-                            cx,
-                        );
-                    }))
-            }))
+            .child(section_label("Ramp"))
+            .child(self.color_picker(tab, ColorSlot::RampStart, start, window, cx))
+            .child(self.color_picker(tab, ColorSlot::RampEnd, end, window, cx))
+            .into_any()
+    }
+
+    fn color_picker(
+        &mut self,
+        tab: SymbologyTab,
+        slot: ColorSlot,
+        color: Color,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = self
+            .symbology_editor
+            .color_pickers
+            .get(&(tab, slot))
+            .cloned()
+            .unwrap_or_else(|| {
+                let state =
+                    cx.new(|cx| ColorPickerState::new(window, cx).default_value(color.gpui(1.0)));
+                let subscription = cx.subscribe_in(&state, window, move |this, _, event, _, cx| {
+                    let ColorPickerEvent::Change(color) = event;
+                    let Some(color) = color.map(color_from_gpui) else {
+                        return;
+                    };
+                    match slot {
+                        ColorSlot::Constant => this.set_constant_color(tab, color, cx),
+                        ColorSlot::RampStart => this.set_ramp_color(tab, true, color, cx),
+                        ColorSlot::RampEnd => this.set_ramp_color(tab, false, color, cx),
+                    }
+                });
+                self.symbology_editor.subscriptions.push(subscription);
+                self.symbology_editor
+                    .color_pickers
+                    .insert((tab, slot), state.clone());
+                state
+            });
+        ColorPicker::new(&state).small().into_any_element()
+    }
+
+    fn set_constant_color(&mut self, tab: SymbologyTab, color: Color, cx: &mut Context<Self>) {
+        self.update_symbology(
+            |style| match tab {
+                SymbologyTab::Fill => {
+                    style.points.fill = SymbolValue::Constant(color);
+                    style.polygons.fill = SymbolValue::Constant(color);
+                }
+                SymbologyTab::Color => {
+                    style.points.col = SymbolValue::Constant(color);
+                    style.lines.col = SymbolValue::Constant(color);
+                    style.polygons.col = SymbolValue::Constant(color);
+                }
+                SymbologyTab::Pattern => {
+                    style.polygons.pattern_col = SymbolValue::Constant(color);
+                }
+                _ => {}
+            },
+            cx,
+        );
+    }
+
+    fn ramp_colors(
+        &self,
+        id: LayerId,
+        tab: SymbologyTab,
+        cx: &Context<Self>,
+    ) -> Option<(Color, Color)> {
+        let style = self.map.read(cx).layer_symbology(id)?;
+        match tab {
+            SymbologyTab::Fill => ramp_endpoints(&style.points.fill),
+            SymbologyTab::Color => ramp_endpoints(&style.points.col),
+            SymbologyTab::Pattern => ramp_endpoints(&style.polygons.pattern_col),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_ramp_color(
+        &mut self,
+        tab: SymbologyTab,
+        start: bool,
+        color: Color,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_symbology(
+            |style| match tab {
+                SymbologyTab::Fill => {
+                    set_ramp_endpoint(&mut style.points.fill, start, color);
+                    set_ramp_endpoint(&mut style.polygons.fill, start, color);
+                }
+                SymbologyTab::Color => {
+                    set_ramp_endpoint(&mut style.points.col, start, color);
+                    set_ramp_endpoint(&mut style.lines.col, start, color);
+                    set_ramp_endpoint(&mut style.polygons.col, start, color);
+                }
+                SymbologyTab::Pattern => {
+                    set_ramp_endpoint(&mut style.polygons.pattern_col, start, color);
+                }
+                _ => {}
+            },
+            cx,
+        );
+    }
+
+    fn classified_parts(
+        &self,
+        id: LayerId,
+        tab: SymbologyTab,
+        cx: &Context<Self>,
+    ) -> Option<(Vec<f64>, usize)> {
+        let style = self.map.read(cx).layer_symbology(id)?;
+        match tab {
+            SymbologyTab::Fill => classified_parts(&style.points.fill),
+            SymbologyTab::Color => classified_parts(&style.points.col),
+            SymbologyTab::Size => classified_parts(&style.points.size),
+            SymbologyTab::Alpha => classified_parts(&style.points.fill_alpha),
+            SymbologyTab::Pattern => classified_parts(&style.polygons.pattern_col),
+            SymbologyTab::Shape => None,
+        }
+    }
+
+    fn set_classified_count(&mut self, tab: SymbologyTab, count: usize, cx: &mut Context<Self>) {
+        self.symbology_editor.tab = tab;
+        self.symbology_editor.class_counts.insert(tab, count);
+        self.symbology_editor
+            .number_inputs
+            .retain(|(input_tab, _), _| *input_tab != tab);
+        self.apply_symbology_mapping(cx);
+    }
+
+    fn class_break_input(
+        &mut self,
+        tab: SymbologyTab,
+        index: usize,
+        value: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = self
+            .symbology_editor
+            .number_inputs
+            .get(&(tab, index))
+            .cloned()
+            .unwrap_or_else(|| {
+                let state = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .default_value(format!("{value:.3}"))
+                        .step(0.1)
+                });
+                let subscription =
+                    cx.subscribe_in(&state, window, move |this, state, event, _, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let value = state.read(cx).value();
+                            if let Ok(value) = value.parse::<f64>() {
+                                this.update_classified_break(tab, index, value, cx);
+                            }
+                        }
+                    });
+                self.symbology_editor.subscriptions.push(subscription);
+                self.symbology_editor
+                    .number_inputs
+                    .insert((tab, index), state.clone());
+                state
+            });
+        NumberInput::new(&state).small().into_any_element()
+    }
+
+    fn update_classified_break(
+        &mut self,
+        tab: SymbologyTab,
+        index: usize,
+        value: f64,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_symbology(
+            |style| match tab {
+                SymbologyTab::Fill => {
+                    set_classified_break(&mut style.points.fill, index, value);
+                    set_classified_break(&mut style.polygons.fill, index, value);
+                }
+                SymbologyTab::Color => {
+                    set_classified_break(&mut style.points.col, index, value);
+                    set_classified_break(&mut style.lines.col, index, value);
+                    set_classified_break(&mut style.polygons.col, index, value);
+                }
+                SymbologyTab::Size => {
+                    set_classified_break(&mut style.points.size, index, value);
+                    set_classified_break(&mut style.lines.lwd, index, value);
+                    set_classified_break(&mut style.polygons.lwd, index, value);
+                }
+                SymbologyTab::Alpha => {
+                    set_classified_break(&mut style.points.fill_alpha, index, value);
+                    set_classified_break(&mut style.polygons.fill_alpha, index, value);
+                    set_classified_break(&mut style.points.col_alpha, index, value);
+                    set_classified_break(&mut style.lines.col_alpha, index, value);
+                    set_classified_break(&mut style.polygons.col_alpha, index, value);
+                }
+                SymbologyTab::Pattern => {
+                    set_classified_break(&mut style.polygons.pattern_col, index, value);
+                    set_classified_break(&mut style.polygons.pattern_size, index, value);
+                    set_classified_break(&mut style.polygons.pattern_density, index, value);
+                }
+                SymbologyTab::Shape => {}
+            },
+            cx,
+        );
+    }
+
+    fn cycle_classified_value(&mut self, tab: SymbologyTab, index: usize, cx: &mut Context<Self>) {
+        self.update_symbology(
+            |style| match tab {
+                SymbologyTab::Fill => {
+                    cycle_classified(&mut style.points.fill, index, next_color);
+                    cycle_classified(&mut style.polygons.fill, index, next_color);
+                }
+                SymbologyTab::Color => {
+                    cycle_classified(&mut style.points.col, index, next_color);
+                    cycle_classified(&mut style.lines.col, index, next_color);
+                    cycle_classified(&mut style.polygons.col, index, next_color);
+                }
+                SymbologyTab::Size => {
+                    cycle_classified(&mut style.points.size, index, next_size);
+                    cycle_classified(&mut style.lines.lwd, index, next_size);
+                    cycle_classified(&mut style.polygons.lwd, index, next_size);
+                }
+                SymbologyTab::Alpha => {
+                    cycle_classified(&mut style.points.fill_alpha, index, next_alpha);
+                    cycle_classified(&mut style.polygons.fill_alpha, index, next_alpha);
+                    cycle_classified(&mut style.points.col_alpha, index, next_alpha);
+                    cycle_classified(&mut style.lines.col_alpha, index, next_alpha);
+                    cycle_classified(&mut style.polygons.col_alpha, index, next_alpha);
+                }
+                SymbologyTab::Pattern => {
+                    cycle_classified(&mut style.polygons.pattern_col, index, next_color);
+                    cycle_classified(&mut style.polygons.pattern_size, index, next_size);
+                    cycle_classified(&mut style.polygons.pattern_density, index, next_alpha);
+                }
+                SymbologyTab::Shape => {}
+            },
+            cx,
+        );
+    }
+
+    fn render_discrete_editor(
+        &mut self,
+        id: LayerId,
+        attribute: Option<String>,
+        tab: SymbologyTab,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(attribute) = attribute else {
+            return div().child("No discrete attribute").into_any();
+        };
+        let Some(layer) = self
+            .selected_layer
+            .and_then(|id| self.map.read(cx).tree().layer(id).cloned())
+        else {
+            return div().child("No layer").into_any();
+        };
+        let categories = categories(&layer, &attribute);
+        let rows = categories.into_iter().map(|category| {
+            let label = discrete_value_label(self.map.read(cx).layer_symbology(id), tab, &category);
+            let selector = format!("{}-value-{category}", tab.label());
+            let category_for_click = category.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(div().flex_1().text_xs().child(category))
+                .child(editor_button(
+                    &label,
+                    &selector,
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.cycle_discrete_value(tab, category_for_click.clone(), cx);
+                    }),
+                ))
+        });
+        div().flex().flex_col().gap_1().children(rows).into_any()
+    }
+
+    pub(crate) fn cycle_discrete_value(
+        &mut self,
+        tab: SymbologyTab,
+        category: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_symbology(
+            |style| match tab {
+                SymbologyTab::Fill => {
+                    cycle_discrete(&mut style.points.fill, &category, next_color);
+                    cycle_discrete(&mut style.polygons.fill, &category, next_color);
+                }
+                SymbologyTab::Color => {
+                    cycle_discrete(&mut style.points.col, &category, next_color);
+                    cycle_discrete(&mut style.lines.col, &category, next_color);
+                    cycle_discrete(&mut style.polygons.col, &category, next_color);
+                }
+                SymbologyTab::Size => {
+                    cycle_discrete(&mut style.points.size, &category, next_size);
+                    cycle_discrete(&mut style.lines.lwd, &category, next_size);
+                    cycle_discrete(&mut style.polygons.lwd, &category, next_size);
+                }
+                SymbologyTab::Shape => {
+                    cycle_discrete(&mut style.points.shape, &category, next_point_shape);
+                    cycle_discrete(&mut style.lines.lty, &category, next_line_type);
+                    cycle_discrete(&mut style.polygons.lty, &category, next_line_type);
+                    cycle_discrete(&mut style.polygons.pattern, &category, next_pattern);
+                }
+                SymbologyTab::Alpha => {
+                    cycle_discrete(&mut style.points.fill_alpha, &category, next_alpha);
+                    cycle_discrete(&mut style.polygons.fill_alpha, &category, next_alpha);
+                    cycle_discrete(&mut style.points.col_alpha, &category, next_alpha);
+                    cycle_discrete(&mut style.lines.col_alpha, &category, next_alpha);
+                    cycle_discrete(&mut style.polygons.col_alpha, &category, next_alpha);
+                }
+                SymbologyTab::Pattern => {
+                    cycle_discrete(&mut style.polygons.pattern_col, &category, next_color);
+                    cycle_discrete(&mut style.polygons.pattern_size, &category, next_size);
+                    cycle_discrete(&mut style.polygons.pattern_density, &category, next_alpha);
+                }
+            },
+            cx,
+        );
+    }
+
+    fn render_color_controls(
+        &mut self,
+        id: LayerId,
+        tab: SymbologyTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let color = self
+            .map
+            .read(cx)
+            .layer_symbology(id)
+            .and_then(|style| match tab {
+                SymbologyTab::Fill => constant_color(&style.points.fill),
+                SymbologyTab::Color => constant_color(&style.points.col),
+                SymbologyTab::Pattern => constant_color(&style.polygons.pattern_col),
+                _ => None,
+            })
+            .unwrap_or(PALETTE[id.0 as usize % PALETTE.len()]);
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(section_label("Color"))
+            .child(self.color_picker(tab, ColorSlot::Constant, color, window, cx))
             .into_any()
     }
 
@@ -488,14 +1250,11 @@ impl RshperApp {
                     )
                 }))
                 .child(
-                    div()
-                        .id("custom-image")
+                    Button::new("custom-image")
+                        .ghost()
+                        .xsmall()
+                        .label("Image...")
                         .debug_selector(|| "custom-image".into())
-                        .px_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(BORDER)
-                        .child("Image...")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.prompt_symbol_image(cx);
                         })),
@@ -593,92 +1352,139 @@ impl RshperApp {
         div().flex().flex_col().gap_1().children(groups).into_any()
     }
 
-    fn apply_symbology_mapping(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn apply_symbology_mapping(&mut self, cx: &mut Context<Self>) {
         let Some(layer) = self
             .selected_layer
             .and_then(|id| self.map.read(cx).tree().layer(id).cloned())
         else {
             return;
         };
-        let method = self.symbology_editor.method;
         let tab = self.symbology_editor.tab;
-        let Some(attribute) = self.symbology_editor.attributes.get(&tab).cloned() else {
-            return;
-        };
+        let method = self
+            .symbology_editor
+            .methods
+            .get(&tab)
+            .copied()
+            .unwrap_or(MappingMethod::Constant);
         let base =
             PALETTE[self.selected_layer.map(|id| id.0 as usize).unwrap_or(0) % PALETTE.len()];
+        if method == MappingMethod::Constant {
+            self.update_symbology(|style| reset_tab(style, tab, base), cx);
+            return;
+        }
+        let available = match method {
+            MappingMethod::Discrete => discrete_attributes(&layer),
+            MappingMethod::Continuous | MappingMethod::Classified => numeric_attributes(&layer),
+            MappingMethod::Constant => Vec::new(),
+        };
+        let attribute = self
+            .symbology_editor
+            .attributes
+            .get(&tab)
+            .filter(|attribute| available.contains(attribute))
+            .cloned()
+            .or_else(|| available.first().cloned());
+        let Some(attribute) = attribute else {
+            return;
+        };
+        self.symbology_editor
+            .attributes
+            .insert(tab, attribute.clone());
+        let class_count = self
+            .symbology_editor
+            .class_counts
+            .get(&tab)
+            .copied()
+            .unwrap_or(3);
         self.update_symbology(
-            |style| {
-                if method == MappingMethod::Constant {
-                    reset_tab(style, tab, base);
-                    return;
+            |style| match tab {
+                SymbologyTab::Fill => {
+                    let scale =
+                        color_scale_with_classes(method, &layer, &attribute, base, class_count);
+                    style.points.fill = SymbolValue::Mapped(scale.clone());
+                    style.polygons.fill = SymbolValue::Mapped(scale);
                 }
-                match tab {
-                    SymbologyTab::Fill => {
-                        let scale = color_scale(method, &layer, &attribute, base);
-                        style.points.fill = SymbolValue::Mapped(scale.clone());
-                        style.polygons.fill = SymbolValue::Mapped(scale);
-                    }
-                    SymbologyTab::Color => {
-                        let scale = color_scale(method, &layer, &attribute, base);
-                        style.points.col = SymbolValue::Mapped(scale.clone());
-                        style.lines.col = SymbolValue::Mapped(scale.clone());
-                        style.polygons.col = SymbolValue::Mapped(scale);
-                    }
-                    SymbologyTab::Size => {
-                        style.points.size = SymbolValue::Mapped(number_scale(
+                SymbologyTab::Color => {
+                    let scale =
+                        color_scale_with_classes(method, &layer, &attribute, base, class_count);
+                    style.points.col = SymbolValue::Mapped(scale.clone());
+                    style.lines.col = SymbolValue::Mapped(scale.clone());
+                    style.polygons.col = SymbolValue::Mapped(scale);
+                }
+                SymbologyTab::Size => {
+                    style.points.size = SymbolValue::Mapped(number_scale_with_classes(
+                        method,
+                        &layer,
+                        &attribute,
+                        class_count,
+                        [4.0, 20.0],
+                    ));
+                    style.lines.lwd = SymbolValue::Mapped(number_scale_with_classes(
+                        method,
+                        &layer,
+                        &attribute,
+                        class_count,
+                        [1.0, 6.0],
+                    ));
+                    style.polygons.lwd = SymbolValue::Mapped(number_scale_with_classes(
+                        method,
+                        &layer,
+                        &attribute,
+                        class_count,
+                        [1.0, 4.0],
+                    ));
+                }
+                SymbologyTab::Shape => {
+                    style.points.shape = SymbolValue::Mapped(point_shape_scale(&layer, &attribute));
+                    let line_scale = line_type_scale(&layer, &attribute);
+                    style.lines.lty = SymbolValue::Mapped(line_scale.clone());
+                    style.polygons.lty = SymbolValue::Mapped(line_scale);
+                    style.polygons.pattern = SymbolValue::Mapped(pattern_scale(&layer, &attribute));
+                }
+                SymbologyTab::Alpha => {
+                    let fill_scale = number_scale_with_classes(
+                        method,
+                        &layer,
+                        &attribute,
+                        class_count,
+                        [0.2, 1.0],
+                    );
+                    let col_scale = number_scale_with_classes(
+                        method,
+                        &layer,
+                        &attribute,
+                        class_count,
+                        [0.4, 1.0],
+                    );
+                    style.points.fill_alpha = SymbolValue::Mapped(fill_scale.clone());
+                    style.points.col_alpha = SymbolValue::Mapped(col_scale.clone());
+                    style.lines.col_alpha = SymbolValue::Mapped(col_scale.clone());
+                    style.polygons.fill_alpha = SymbolValue::Mapped(fill_scale);
+                    style.polygons.col_alpha = SymbolValue::Mapped(col_scale);
+                }
+                SymbologyTab::Pattern => {
+                    style.polygons.pattern_col = SymbolValue::Mapped(color_scale_with_classes(
+                        method,
+                        &layer,
+                        &attribute,
+                        base,
+                        class_count,
+                    ));
+                    style.polygons.pattern_size = SymbolValue::Mapped(number_scale_with_classes(
+                        method,
+                        &layer,
+                        &attribute,
+                        class_count,
+                        [1.0, 4.0],
+                    ));
+                    style.polygons.pattern_density =
+                        SymbolValue::Mapped(number_scale_with_classes(
                             method,
                             &layer,
                             &attribute,
-                            [4.0, 20.0],
-                        ));
-                        style.lines.lwd = SymbolValue::Mapped(number_scale(
-                            method,
-                            &layer,
-                            &attribute,
-                            [1.0, 6.0],
-                        ));
-                        style.polygons.lwd = SymbolValue::Mapped(number_scale(
-                            method,
-                            &layer,
-                            &attribute,
-                            [1.0, 4.0],
-                        ));
-                    }
-                    SymbologyTab::Shape => {
-                        style.points.shape =
-                            SymbolValue::Mapped(point_shape_scale(&layer, &attribute));
-                        let line_scale = line_type_scale(&layer, &attribute);
-                        style.lines.lty = SymbolValue::Mapped(line_scale.clone());
-                        style.polygons.lty = SymbolValue::Mapped(line_scale);
-                        style.polygons.pattern =
-                            SymbolValue::Mapped(pattern_scale(&layer, &attribute));
-                    }
-                    SymbologyTab::Alpha => {
-                        let fill_scale = number_scale(method, &layer, &attribute, [0.2, 1.0]);
-                        let col_scale = number_scale(method, &layer, &attribute, [0.4, 1.0]);
-                        style.points.fill_alpha = SymbolValue::Mapped(fill_scale.clone());
-                        style.points.col_alpha = SymbolValue::Mapped(col_scale.clone());
-                        style.lines.col_alpha = SymbolValue::Mapped(col_scale.clone());
-                        style.polygons.fill_alpha = SymbolValue::Mapped(fill_scale);
-                        style.polygons.col_alpha = SymbolValue::Mapped(col_scale);
-                    }
-                    SymbologyTab::Pattern => {
-                        style.polygons.pattern_col =
-                            SymbolValue::Mapped(color_scale(method, &layer, &attribute, base));
-                        style.polygons.pattern_size = SymbolValue::Mapped(number_scale(
-                            method,
-                            &layer,
-                            &attribute,
-                            [1.0, 4.0],
-                        ));
-                        style.polygons.pattern_density = SymbolValue::Mapped(number_scale(
-                            method,
-                            &layer,
-                            &attribute,
+                            class_count,
                             [0.2, 0.9],
                         ));
-                    }
                 }
             },
             cx,
@@ -765,6 +1571,371 @@ impl RshperApp {
     }
 }
 
+fn color_from_gpui(color: gpui_kit::Hsla) -> Color {
+    let color = color.to_rgb();
+    let channel = |value: f32| (value * 255.0).round().clamp(0.0, 255.0) as u8;
+    Color::new(channel(color.r), channel(color.g), channel(color.b))
+}
+
+fn constant_color(value: &SymbolValue<Color>) -> Option<Color> {
+    match value {
+        SymbolValue::Constant(color) => Some(*color),
+        _ => None,
+    }
+}
+
+fn ramp_endpoints(value: &SymbolValue<Color>) -> Option<(Color, Color)> {
+    match value {
+        SymbolValue::Mapped(Scale::Continuous { range, .. }) => Some((range[0], range[1])),
+        SymbolValue::Mapped(Scale::Classified { values, .. }) => {
+            Some((*values.first()?, *values.last()?))
+        }
+        SymbolValue::Mapped(Scale::Discrete { values, .. }) => {
+            Some((*values.first_key_value()?.1, *values.last_key_value()?.1))
+        }
+        _ => None,
+    }
+}
+
+fn set_ramp_endpoint(value: &mut SymbolValue<Color>, start: bool, color: Color) {
+    let (mut first, mut last) = match ramp_endpoints(value) {
+        Some(endpoints) => endpoints,
+        None => return,
+    };
+    if start {
+        first = color;
+    } else {
+        last = color;
+    }
+    match value {
+        SymbolValue::Mapped(Scale::Continuous { range, .. }) => *range = [first, last],
+        SymbolValue::Mapped(Scale::Classified { values, .. }) => {
+            let count = values.len();
+            for (index, value) in values.iter_mut().enumerate() {
+                let fraction = index as f64 / count.saturating_sub(1).max(1) as f64;
+                *value = first.interpolate(&last, fraction);
+            }
+        }
+        SymbolValue::Mapped(Scale::Discrete { values, .. }) => {
+            let count = values.len();
+            for (index, value) in values.values_mut().enumerate() {
+                let fraction = index as f64 / count.saturating_sub(1).max(1) as f64;
+                *value = first.interpolate(&last, fraction);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn classified_parts<T>(value: &SymbolValue<T>) -> Option<(Vec<f64>, usize)> {
+    match value {
+        SymbolValue::Mapped(Scale::Classified { breaks, values, .. }) => {
+            Some((breaks.clone(), values.len()))
+        }
+        _ => None,
+    }
+}
+
+fn classified_value_label(
+    style: Option<&LayerSymbology>,
+    tab: SymbologyTab,
+    index: usize,
+) -> String {
+    let Some(style) = style else {
+        return String::new();
+    };
+    match tab {
+        SymbologyTab::Fill => color_class_label(&style.points.fill, index),
+        SymbologyTab::Color => color_class_label(&style.points.col, index),
+        SymbologyTab::Size => number_class_label(&style.points.size, index),
+        SymbologyTab::Alpha => number_class_label(&style.points.fill_alpha, index),
+        SymbologyTab::Pattern => color_class_label(&style.polygons.pattern_col, index),
+        SymbologyTab::Shape => String::new(),
+    }
+}
+
+fn discrete_value_label(
+    style: Option<&LayerSymbology>,
+    tab: SymbologyTab,
+    category: &str,
+) -> String {
+    let Some(style) = style else {
+        return String::new();
+    };
+    match tab {
+        SymbologyTab::Fill => color_discrete_label(&style.points.fill, category),
+        SymbologyTab::Color => color_discrete_label(&style.points.col, category),
+        SymbologyTab::Size => number_discrete_label(&style.points.size, category),
+        SymbologyTab::Shape => shape_discrete_label(&style.points.shape, category),
+        SymbologyTab::Alpha => number_discrete_label(&style.points.fill_alpha, category),
+        SymbologyTab::Pattern => color_discrete_label(&style.polygons.pattern_col, category),
+    }
+}
+
+fn color_class_label(value: &SymbolValue<Color>, index: usize) -> String {
+    match value {
+        SymbolValue::Mapped(Scale::Classified { values, .. }) => values
+            .get(index)
+            .map(|color| format!("#{:06x}", color.hex()))
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn number_class_label(value: &SymbolValue<f32>, index: usize) -> String {
+    match value {
+        SymbolValue::Mapped(Scale::Classified { values, .. }) => values
+            .get(index)
+            .map(|value| format!("{value:.2}"))
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn color_discrete_label(value: &SymbolValue<Color>, category: &str) -> String {
+    match value {
+        SymbolValue::Mapped(Scale::Discrete { values, .. }) => values
+            .get(category)
+            .map(|color| format!("#{:06x}", color.hex()))
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn number_discrete_label(value: &SymbolValue<f32>, category: &str) -> String {
+    match value {
+        SymbolValue::Mapped(Scale::Discrete { values, .. }) => values
+            .get(category)
+            .map(|value| format!("{value:.2}"))
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn shape_discrete_label(value: &SymbolValue<PointShape>, category: &str) -> String {
+    match value {
+        SymbolValue::Mapped(Scale::Discrete { values, .. }) => values
+            .get(category)
+            .map(|shape| point_shape_name(shape).to_string())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn set_classified_break<T>(value: &mut SymbolValue<T>, index: usize, value_to_set: f64) {
+    if let SymbolValue::Mapped(Scale::Classified { breaks, .. }) = value
+        && index < breaks.len()
+    {
+        let minimum = if index == 0 {
+            f64::MIN
+        } else {
+            breaks[index - 1] + 0.001
+        };
+        let maximum = if index + 1 == breaks.len() {
+            f64::MAX
+        } else {
+            breaks[index + 1] - 0.001
+        };
+        if minimum <= maximum {
+            breaks[index] = value_to_set.clamp(minimum, maximum);
+        }
+    }
+}
+
+fn cycle_classified<T: Clone>(value: &mut SymbolValue<T>, index: usize, next: fn(T) -> T) {
+    if let SymbolValue::Mapped(Scale::Classified { values, .. }) = value
+        && let Some(current) = values.get_mut(index)
+    {
+        *current = next(current.clone());
+    }
+}
+
+fn cycle_discrete<T: Clone>(value: &mut SymbolValue<T>, category: &str, next: fn(T) -> T) {
+    if let SymbolValue::Mapped(Scale::Discrete { values, .. }) = value
+        && let Some(current) = values.get_mut(category)
+    {
+        *current = next(current.clone());
+    }
+}
+
+fn next_color(color: Color) -> Color {
+    let index = PALETTE
+        .iter()
+        .position(|candidate| *candidate == color)
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    PALETTE[index % PALETTE.len()]
+}
+
+fn next_size(value: f32) -> f32 {
+    const VALUES: [f32; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+    VALUES
+        .iter()
+        .copied()
+        .find(|candidate| *candidate > value)
+        .unwrap_or(VALUES[0])
+}
+
+fn next_alpha(value: f32) -> f32 {
+    const VALUES: [f32; 5] = [0.2, 0.4, 0.6, 0.8, 1.0];
+    VALUES
+        .iter()
+        .copied()
+        .find(|candidate| *candidate > value)
+        .unwrap_or(VALUES[0])
+}
+
+fn next_point_shape(shape: PointShape) -> PointShape {
+    const VALUES: [PointShape; 7] = [
+        PointShape::Circle,
+        PointShape::Square,
+        PointShape::Triangle,
+        PointShape::Diamond,
+        PointShape::Cross,
+        PointShape::Plus,
+        PointShape::Star,
+    ];
+    let index = VALUES
+        .iter()
+        .position(|candidate| *candidate == shape)
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    VALUES[index % VALUES.len()].clone()
+}
+
+fn next_line_type(line_type: LineType) -> LineType {
+    const VALUES: [LineType; 6] = [
+        LineType::Solid,
+        LineType::Dashed,
+        LineType::Dotted,
+        LineType::DotDash,
+        LineType::LongDash,
+        LineType::TwoDash,
+    ];
+    let index = VALUES
+        .iter()
+        .position(|candidate| *candidate == line_type)
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    VALUES[index % VALUES.len()]
+}
+
+fn next_pattern(pattern: FillPattern) -> FillPattern {
+    const VALUES: [FillPattern; 4] = [
+        FillPattern::None,
+        FillPattern::Hatch,
+        FillPattern::CrossHatch,
+        FillPattern::Dots,
+    ];
+    let index = VALUES
+        .iter()
+        .position(|candidate| *candidate == pattern)
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    VALUES[index % VALUES.len()]
+}
+
+fn discrete_attributes(layer: &VectorLayer) -> Vec<String> {
+    attributes(layer)
+        .into_iter()
+        .filter(|name| {
+            let mut values = layer.features.iter().filter_map(|feature| {
+                feature
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.name == *name)
+                    .map(|attribute| &attribute.value)
+                    .filter(|value| !matches!(value, AttributeValue::Null))
+            });
+            let Some(first) = values.next() else {
+                return false;
+            };
+            matches!(first, AttributeValue::Integer(_) | AttributeValue::Text(_))
+                && values.all(|value| {
+                    matches!(value, AttributeValue::Integer(_) | AttributeValue::Text(_))
+                })
+        })
+        .collect()
+}
+
+fn numeric_attributes(layer: &VectorLayer) -> Vec<String> {
+    layer
+        .features
+        .first()
+        .map(|feature| {
+            feature
+                .attributes
+                .iter()
+                .map(|attribute| attribute.name.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| {
+            let mut values = layer.features.iter().filter_map(|feature| {
+                feature
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.name == *name)
+                    .map(|attribute| &attribute.value)
+                    .filter(|value| !matches!(value, AttributeValue::Null))
+            });
+            let Some(first) = values.next() else {
+                return false;
+            };
+            matches!(first, AttributeValue::Integer(_) | AttributeValue::Real(_))
+                && values.all(|value| {
+                    matches!(value, AttributeValue::Integer(_) | AttributeValue::Real(_))
+                })
+        })
+        .collect()
+}
+
+fn histogram(layer: &VectorLayer, attribute: &str, bins: usize) -> Vec<usize> {
+    let bins = bins.max(1);
+    let domain = domain(layer, attribute);
+    let mut counts = vec![0; bins];
+    for value in layer
+        .features
+        .iter()
+        .filter_map(|feature| numeric_attribute(feature, attribute))
+    {
+        let fraction = ((value - domain[0]) / (domain[1] - domain[0])).clamp(0.0, 1.0);
+        let index = ((fraction * bins as f64) as usize).min(bins - 1);
+        counts[index] += 1;
+    }
+    counts
+}
+
+fn continuous_parts<T>(value: &SymbolValue<T>) -> Option<ContinuousParts> {
+    match value {
+        SymbolValue::Mapped(Scale::Continuous { domain, curve, .. }) => {
+            Some((*domain, curve.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn set_continuous_curve<T>(value: &mut SymbolValue<T>, curve: &[(f64, f64)]) {
+    if let SymbolValue::Mapped(Scale::Continuous { curve: current, .. }) = value {
+        *current = curve.to_vec();
+    }
+}
+
+fn curve_screen_position(bounds: Bounds<Pixels>, value: (f64, f64)) -> gpui_kit::Point<Pixels> {
+    let x = f32::from(bounds.origin.x) + value.0 as f32 * f32::from(bounds.size.width);
+    let y = f32::from(bounds.bottom_right().y) - value.1 as f32 * f32::from(bounds.size.height);
+    point(px(x), px(y))
+}
+
+fn curve_value_at(bounds: Bounds<Pixels>, position: gpui_kit::Point<Pixels>) -> (f64, f64) {
+    let width = f32::from(bounds.size.width).max(1.0);
+    let height = f32::from(bounds.size.height).max(1.0);
+    let x = (f32::from(position.x - bounds.origin.x) / width).clamp(0.0, 1.0);
+    let y = (f32::from(bounds.bottom_right().y - position.y) / height).clamp(0.0, 1.0);
+    (x as f64, y as f64)
+}
+
 #[derive(Clone, Copy)]
 enum NumberTarget {
     PointSize,
@@ -787,23 +1958,21 @@ fn number_row(
         .gap_1()
         .child(div().w_24().child(label))
         .child(
-            div()
-                .id(SharedString::from(format!("{label}-minus")))
-                .px_1()
-                .border_1()
-                .border_color(BORDER)
-                .child("-")
+            Button::new(SharedString::from(format!("{label}-minus")))
+                .ghost()
+                .xsmall()
+                .label("-")
+                .debug_selector(|| format!("{label}-minus"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.adjust_number(target, -0.1, cx);
                 })),
         )
         .child(
-            div()
-                .id(SharedString::from(format!("{label}-plus")))
-                .px_1()
-                .border_1()
-                .border_color(BORDER)
-                .child("+")
+            Button::new(SharedString::from(format!("{label}-plus")))
+                .ghost()
+                .xsmall()
+                .label("+")
+                .debug_selector(|| format!("{label}-plus"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.adjust_number(target, 0.1, cx);
                 })),
@@ -814,60 +1983,38 @@ fn number_row(
 fn parameter_checkbox(
     tab: SymbologyTab,
     checked: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    on_change: impl Fn(&bool, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
-    div()
-        .id(SharedString::from(format!("enable-{}", tab.label())))
+    Checkbox::new(SharedString::from(format!("enable-{}", tab.label())))
+        .label(tab.label())
+        .checked(checked)
         .debug_selector(|| format!("enable-{}", tab.label()))
-        .flex()
-        .items_center()
-        .gap_1()
-        .px_1()
-        .text_xs()
-        .child(
-            div()
-                .w_3()
-                .h_3()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_sm()
-                .border_1()
-                .border_color(if checked { ACCENT } else { MUTED })
-                .bg(if checked { ACCENT } else { TOOLBAR })
-                .text_color(TOOLBAR)
-                .child(if checked { "✓" } else { "" }),
-        )
-        .child(tab.label())
-        .on_click(on_click)
-        .into_any()
+        .on_change(move |checked, window, cx| on_change(checked, window, cx))
+        .into_any_element()
 }
 
 fn editor_button(
     label: &str,
     selector: &str,
     selected: bool,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
-    div()
-        .id(SharedString::from(selector.to_string()))
+    let button = Button::new(SharedString::from(selector.to_string()))
+        .xsmall()
+        .label(label.to_string())
         .debug_selector(|| selector.to_string())
-        .px_1()
-        .py_0()
-        .rounded_sm()
-        .text_xs()
-        .border_1()
-        .border_color(BORDER)
-        .bg(if selected { SELECTED } else { TOOLBAR })
-        .child(label.to_string())
-        .on_click(on_click)
-        .into_any()
+        .on_click(on_click);
+    if selected {
+        button.primary().into_any_element()
+    } else {
+        button.ghost().into_any_element()
+    }
 }
 
 fn section_label(label: &'static str) -> AnyElement {
     div()
         .text_xs()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
         .text_color(MUTED)
         .child(label)
         .into_any()
@@ -923,10 +2070,43 @@ pub fn color_scale(
     }
 }
 
-pub fn number_scale(
+pub fn color_scale_with_classes(
     method: MappingMethod,
     layer: &VectorLayer,
     attribute: &str,
+    base: Color,
+    class_count: usize,
+) -> Scale<Color> {
+    if method != MappingMethod::Classified {
+        return color_scale(method, layer, attribute, base);
+    }
+    let class_count = class_count.max(1);
+    let values = (0..class_count)
+        .map(|index| {
+            let fraction = index as f64 / class_count.saturating_sub(1).max(1) as f64;
+            lighten(base).interpolate(&base, fraction)
+        })
+        .collect();
+    Scale::classified(
+        attribute,
+        class_breaks(domain(layer, attribute), class_count),
+        values,
+        Some(base),
+    )
+}
+
+fn class_breaks(domain: [f64; 2], count: usize) -> Vec<f64> {
+    let count = count.max(1);
+    (0..=count)
+        .map(|index| domain[0] + (domain[1] - domain[0]) * index as f64 / count as f64)
+        .collect()
+}
+
+pub fn number_scale_with_classes(
+    method: MappingMethod,
+    layer: &VectorLayer,
+    attribute: &str,
+    class_count: usize,
     range: [f32; 2],
 ) -> Scale<f32> {
     let domain = domain(layer, attribute);
@@ -934,12 +2114,21 @@ pub fn number_scale(
         MappingMethod::Constant | MappingMethod::Continuous => {
             Scale::continuous(attribute, domain, range)
         }
-        MappingMethod::Classified => Scale::classified(
-            attribute,
-            vec![domain[0], domain[1] / 3.0, domain[1] * 2.0 / 3.0, domain[1]],
-            vec![range[0], (range[0] + range[1]) / 2.0, range[1]],
-            Some(range[0]),
-        ),
+        MappingMethod::Classified => {
+            let class_count = class_count.max(1);
+            let values = (0..class_count)
+                .map(|index| {
+                    let fraction = index as f64 / class_count.saturating_sub(1).max(1) as f64;
+                    range[0].interpolate(&range[1], fraction)
+                })
+                .collect();
+            Scale::classified(
+                attribute,
+                class_breaks(domain, class_count),
+                values,
+                Some(range[0]),
+            )
+        }
         MappingMethod::Discrete => {
             let values = categories(layer, attribute)
                 .into_iter()

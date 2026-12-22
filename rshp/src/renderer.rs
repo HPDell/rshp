@@ -2,7 +2,7 @@ use std::{cell::RefCell, collections::BTreeMap, path::PathBuf, rc::Rc, sync::Arc
 
 use gdal::vector::ToGdal;
 use geo_types::{Coord, Geometry, LineString, Polygon};
-use gpui::{
+use gpui_kit::{
     App, BorderStyle, Bounds, Corners, FillOptions, FillRule, Image, ImageFormat, PathBuilder,
     PathStyle, Pixels, Point, RenderImage, StrokeOptions, Window, point, px, quad,
 };
@@ -373,7 +373,7 @@ fn paint_static_point_quad(
     let diameter = radius * 2.0;
     let point_bounds = Bounds {
         origin: point(center.x - radius, center.y - radius),
-        size: gpui::size(diameter, diameter),
+        size: gpui_kit::size(diameter, diameter),
     };
     window.paint_quad(quad(
         point_bounds,
@@ -516,7 +516,7 @@ fn paint_cached_polygon_strokes(
 
 fn paint_geometry_mesh(
     mesh: &GeometryMesh,
-    color: gpui::Hsla,
+    color: gpui_kit::Hsla,
     viewport: Viewport,
     bounds: Bounds<Pixels>,
     window: &mut Window,
@@ -1256,7 +1256,7 @@ fn paint_scanline(
     value: f32,
     horizontal: bool,
     width: f32,
-    color: gpui::Hsla,
+    color: gpui_kit::Hsla,
     viewport: Viewport,
     bounds: Bounds<Pixels>,
     window: &mut Window,
@@ -1389,10 +1389,10 @@ fn paint_image_data(
     let side = px(size * 2.0);
     let bounds = Bounds {
         origin: point(center.x - side / 2.0, center.y - side / 2.0),
-        size: gpui::size(side, side),
+        size: gpui_kit::size(side, side),
     };
     window
-        .paint_image(bounds, Corners::default(), image, 0, false)
+        .paint_image(bounds, bounds, Corners::default(), image, 0, false)
         .is_ok()
 }
 

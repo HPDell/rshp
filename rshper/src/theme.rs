@@ -1,4 +1,4 @@
-use gpui::Rgba;
+use gpui_kit::Rgba;
 
 pub const fn zed_rgb(hex: u32) -> Rgba {
     Rgba {
@@ -16,9 +16,6 @@ pub const EDITOR: Rgba = zed_rgb(0xfafafa);
 pub const BORDER: Rgba = zed_rgb(0xc9c9ca);
 pub const BORDER_VARIANT: Rgba = zed_rgb(0xdfdfe0);
 pub const HOVER: Rgba = zed_rgb(0xdfdfe0);
-pub const SELECTED: Rgba = zed_rgb(0xcbcdf6);
-pub const INFO_BACKGROUND: Rgba = zed_rgb(0xe2e2fa);
 pub const TEXT: Rgba = zed_rgb(0x242529);
 pub const MUTED: Rgba = zed_rgb(0x58585a);
-pub const PLACEHOLDER: Rgba = zed_rgb(0x7e8086);
 pub const ACCENT: Rgba = zed_rgb(0x5c78e2);

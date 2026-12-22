@@ -1,6 +1,8 @@
 use std::{ffi::OsStr, path::PathBuf};
 
-use gpui::{App, Application, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui_kit::{
+    App, Bounds, WindowBounds, WindowOptions, application, init, open_window, prelude::*, px, size,
+};
 use rshp::{LoadOptions, MapView, VectorDataset};
 
 fn main() {
@@ -34,17 +36,19 @@ fn main() {
         return;
     }
 
-    Application::new().run(move |cx: &mut App| {
+    application().run(move |cx: &mut App| {
+        init(cx);
         let bounds = Bounds::centered(None, size(px(1100.0), px(760.0)), cx);
-        cx.open_window(
+        open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..WindowOptions::default()
             },
+            cx,
             move |_, cx| cx.new(|_| MapView::new(dataset)),
         )
         .unwrap();
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }

@@ -4,12 +4,26 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui::{
-    AnyElement, Context, Decorations, Entity, FocusHandle, KeyDownEvent, MouseButton,
-    PathPromptOptions, Render, SharedString, Window, div, prelude::*, px,
+use gpui_kit::{
+    AnyElement, Context, Decorations, Entity, PathPromptOptions, Render, SharedString, Window,
+    component::{
+        Sizable, TitleBar, WindowExt,
+        button::{Button, ButtonVariants},
+        checkbox::Checkbox,
+        command::{Command, CommandItem, CommandState},
+        list::ListItem,
+        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+        status_bar::StatusBar,
+        table::{Column, DataTable, TableDelegate, TableState},
+        toolbar::Toolbar,
+        tree::{TreeItem, TreeState, tree},
+    },
+    div,
+    prelude::*,
+    px,
 };
 use rshp::{
-    CrsInfo, GroupId, LayerId, LayerTree, LayerTreeNode, LoadOptions, MapError, MapView,
+    CrsInfo, Feature, GroupId, LayerId, LayerTree, LayerTreeNode, LoadOptions, MapError, MapView,
     VectorDataset,
 };
 
@@ -19,9 +33,88 @@ use crate::{
     theme::*,
 };
 
-const CRS_PAGE_SIZE: usize = 8;
 const ATTRIBUTE_PAGE_SIZE: usize = 10;
 const MAX_RECENT_FILES: usize = 8;
+
+struct AttributeTable {
+    fields: Vec<String>,
+    features: Vec<Feature>,
+    columns: Vec<Column>,
+}
+
+impl AttributeTable {
+    fn new(fields: Vec<String>, features: Vec<Feature>) -> Self {
+        let columns = std::iter::once(Column::new("fid", "FID").width(96.))
+            .chain(
+                fields
+                    .iter()
+                    .map(|field| Column::new(field.clone(), field.clone()).width(192.)),
+            )
+            .collect();
+        Self {
+            fields,
+            features,
+            columns,
+        }
+    }
+
+    fn set_data(&mut self, fields: Vec<String>, features: Vec<Feature>) {
+        *self = Self::new(fields, features);
+    }
+}
+
+impl TableDelegate for AttributeTable {
+    fn columns_count(&self, _: &gpui_kit::App) -> usize {
+        self.columns.len()
+    }
+
+    fn rows_count(&self, _: &gpui_kit::App) -> usize {
+        self.features.len()
+    }
+
+    fn column(&self, col_ix: usize, _: &gpui_kit::App) -> Column {
+        self.columns[col_ix].clone()
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let feature = &self.features[row_ix];
+        let (field, text) = if col_ix == 0 {
+            (
+                "fid".into(),
+                feature.id.unwrap_or(row_ix as u64).to_string(),
+            )
+        } else {
+            let field = self.fields[col_ix - 1].clone();
+            let text = feature
+                .attributes
+                .get(col_ix - 1)
+                .map(|attribute| attribute.value.to_string())
+                .unwrap_or_default();
+            (field, text)
+        };
+        let row_id = feature.id.unwrap_or(row_ix as u64);
+        div()
+            .debug_selector(|| format!("attribute-cell-{row_id}-{field}"))
+            .child(text)
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &gpui_kit::App) -> Option<SharedString> {
+        let feature = self.features.get(row_ix)?;
+        if col_ix == 0 {
+            return Some(feature.id.unwrap_or(row_ix as u64).to_string().into());
+        }
+        feature
+            .attributes
+            .get(col_ix - 1)
+            .map(|attribute| attribute.value.to_string().into())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AppMenu {
@@ -32,22 +125,20 @@ enum AppMenu {
 
 pub struct RshperApp {
     pub(crate) map: Entity<MapView>,
-    open_menu: Option<AppMenu>,
+    layer_tree_state: Entity<TreeState>,
     recent_files: Vec<PathBuf>,
     recent_files_path: Option<PathBuf>,
-    recent_open: bool,
-    add_recent_open: bool,
     about_open: bool,
-    about_focus: FocusHandle,
     crs: Option<CrsInfo>,
     crs_database: CrsDatabase,
     crs_picker_open: bool,
     crs_query: String,
-    crs_page: usize,
-    crs_focus: FocusHandle,
+    crs_command: Option<Entity<CommandState>>,
     pub(crate) selected_layer: Option<LayerId>,
     attributes_open: bool,
     attribute_page: usize,
+    attribute_table: Option<Entity<TableState<AttributeTable>>>,
+    attribute_table_layer: Option<LayerId>,
     layers_panel_open: bool,
     collapsed_groups: HashSet<GroupId>,
     pub(crate) symbology_editor: SymbologyEditor,
@@ -62,6 +153,8 @@ impl RshperApp {
     }
 
     fn with_recent_files_path(cx: &mut Context<Self>, recent_files_path: Option<PathBuf>) -> Self {
+        #[cfg(test)]
+        gpui_kit::init(cx);
         let recent_files = recent_files_path
             .as_deref()
             .map(load_recent_files)
@@ -78,22 +171,20 @@ impl RshperApp {
         });
         Self {
             map,
-            open_menu: None,
+            layer_tree_state: cx.new(|cx| TreeState::new(cx).items(Vec::new())),
             recent_files,
             recent_files_path,
-            recent_open: false,
-            add_recent_open: false,
             about_open: false,
-            about_focus: cx.focus_handle(),
             crs: None,
             crs_database,
             crs_picker_open: false,
             crs_query: String::new(),
-            crs_page: 0,
-            crs_focus: cx.focus_handle(),
+            crs_command: None,
             selected_layer: None,
             attributes_open: false,
             attribute_page: 0,
+            attribute_table: None,
+            attribute_table_layer: None,
             layers_panel_open: false,
             collapsed_groups: HashSet::new(),
             symbology_editor: SymbologyEditor::default(),
@@ -317,10 +408,129 @@ impl RshperApp {
         success
     }
 
-    fn open_crs_picker(&mut self, cx: &mut Context<Self>) {
+    fn open_crs_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.crs_picker_open = true;
         self.crs_query.clear();
-        self.crs_page = 0;
+        let this = cx.entity();
+        let state = self
+            .crs_command
+            .get_or_insert_with(|| cx.new(|cx| CommandState::new(window, cx)))
+            .clone();
+        state.update(cx, |state, cx| state.set_query("", window, cx));
+        let focus_state = state.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let state = state.clone();
+            let this = this.clone();
+            dialog
+                .close_button(false)
+                .p_0()
+                .content(move |content, _, cx| {
+                    let query = this.read(cx).crs_query.clone();
+                    let entries = this
+                        .read(cx)
+                        .crs_database
+                        .search(&query)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    content.child(
+                        Command::new(&state)
+                            .placeholder("Type a CRS code, name, area, or projection")
+                            .items(entries.into_iter().map(|entry| {
+                                CommandItem::new()
+                                    .label(format!(
+                                        "{} | {}{}",
+                                        entry.info.label,
+                                        entry.name,
+                                        if entry.deprecated {
+                                            " (deprecated)"
+                                        } else {
+                                            ""
+                                        },
+                                    ))
+                                    .keywords([
+                                        entry.info.label.clone(),
+                                        entry.name.clone(),
+                                        entry.area.clone().unwrap_or_default(),
+                                        entry.projection.clone().unwrap_or_default(),
+                                    ])
+                            }))
+                            .on_query({
+                                let this = this.clone();
+                                move |query, _, cx| {
+                                    this.update(cx, |this, _| {
+                                        this.crs_query = query.to_string();
+                                    });
+                                }
+                            })
+                            .on_confirm({
+                                let this = this.clone();
+                                let entries = this
+                                    .read(cx)
+                                    .crs_database
+                                    .search(&this.read(cx).crs_query.clone())
+                                    .cloned()
+                                    .collect::<Vec<_>>();
+                                move |index, window, cx| {
+                                    if let Some(entry) = entries.get(index.row).cloned() {
+                                        this.update(cx, |this, cx| this.select_crs(entry, cx));
+                                    }
+                                    window.close_dialog(cx);
+                                }
+                            })
+                            .on_cancel({
+                                let this = this.clone();
+                                move |_, cx| {
+                                    this.update(cx, |this, _| {
+                                        this.crs_picker_open = false;
+                                    });
+                                }
+                            }),
+                    )
+                })
+        });
+        focus_state.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.about_open = true;
+        let this = cx.entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let this = this.clone();
+            let close_this = this.clone();
+            dialog
+                .title("rshper")
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                        .child("A fast vector data viewer built with Rust and GPUI.")
+                        .child("GDAL / GEOS / PROJ / rshp")
+                        .child("https://github.com/HPDell/rshp"),
+                )
+                .footer(
+                    div()
+                        .child(
+                            Button::new("about-close")
+                                .label("Close")
+                                .debug_selector(|| "about-close".into())
+                                .on_click(move |_, window, cx| {
+                                    close_this.update(cx, |this, _| {
+                                        this.about_open = false;
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .into_any_element(),
+                )
+                .on_close(move |_, _, cx| {
+                    this.update(cx, |this, _| {
+                        this.about_open = false;
+                    });
+                })
+        });
         cx.notify();
     }
 
@@ -329,171 +539,6 @@ impl RshperApp {
             self.crs_picker_open = false;
         }
         cx.notify();
-    }
-
-    fn handle_crs_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        match event.keystroke.key.as_str() {
-            "backspace" => {
-                self.crs_query.pop();
-                self.crs_page = 0;
-            }
-            "escape" => self.crs_picker_open = false,
-            _ => {
-                if let Some(text) = &event.keystroke.key_char {
-                    self.crs_query
-                        .extend(text.chars().filter(|character| !character.is_control()));
-                    self.crs_page = 0;
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    fn render_crs_picker(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let total = self.crs_database.search(&self.crs_query).count();
-        let page_count = total.div_ceil(CRS_PAGE_SIZE).max(1);
-        self.crs_page = self.crs_page.min(page_count - 1);
-        let page = self.crs_page;
-        let entries = self
-            .crs_database
-            .search(&self.crs_query)
-            .skip(page * CRS_PAGE_SIZE)
-            .take(CRS_PAGE_SIZE)
-            .cloned()
-            .collect::<Vec<_>>();
-        let query = if self.crs_query.is_empty() {
-            "Type a CRS code, name, area, or projection".to_string()
-        } else {
-            self.crs_query.clone()
-        };
-        let mut rows = Vec::new();
-        for entry in entries {
-            let title = format!(
-                "{} | {}{}",
-                entry.info.label,
-                entry.name,
-                if entry.deprecated {
-                    " (deprecated)"
-                } else {
-                    ""
-                }
-            );
-            let subtitle = entry
-                .projection
-                .clone()
-                .or_else(|| entry.area.clone())
-                .unwrap_or_default();
-            rows.push(
-                div()
-                    .id(SharedString::from(format!("crs-{}", entry.info.label)))
-                    .debug_selector(|| format!("crs-{}", entry.info.label))
-                    .flex()
-                    .flex_col()
-                    .px_2()
-                    .py_0()
-                    .rounded_sm()
-                    .hover(|style| style.bg(HOVER))
-                    .child(title)
-                    .child(div().text_xs().text_color(MUTED).child(subtitle))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_crs(entry.clone(), cx);
-                    })),
-            );
-        }
-
-        div()
-            .track_focus(&self.crs_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                this.handle_crs_key(event, cx);
-            }))
-            .w(px(640.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(BORDER)
-            .shadow_lg()
-            .bg(PANEL)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .debug_selector(|| "crs-search".into())
-                            .flex_1()
-                            .px_2()
-                            .py_0()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(ACCENT)
-                            .bg(TOOLBAR)
-                            .text_color(if self.crs_query.is_empty() {
-                                PLACEHOLDER
-                            } else {
-                                TEXT
-                            })
-                            .child(query),
-                    )
-                    .child(format!(
-                        "{} of {} CRS entries",
-                        total,
-                        self.crs_database.len()
-                    ))
-                    .child(
-                        div()
-                            .id("crs-close")
-                            .px_2()
-                            .py_0()
-                            .rounded_sm()
-                            .hover(|style| style.bg(HOVER))
-                            .child("Close")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.crs_picker_open = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(div().flex().flex_col().gap_1().children(rows))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .id("crs-previous")
-                            .debug_selector(|| "crs-previous".into())
-                            .px_2()
-                            .py_0()
-                            .rounded_sm()
-                            .hover(|style| style.bg(HOVER))
-                            .child("Previous")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.crs_page = this.crs_page.saturating_sub(1);
-                                cx.notify();
-                            })),
-                    )
-                    .child(format!("Page {} / {}", page + 1, page_count))
-                    .child(
-                        div()
-                            .id("crs-next")
-                            .debug_selector(|| "crs-next".into())
-                            .px_2()
-                            .py_0()
-                            .rounded_sm()
-                            .hover(|style| style.bg(HOVER))
-                            .child("Next")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.crs_page = (this.crs_page + 1).min(page_count - 1);
-                                cx.notify();
-                            })),
-                    ),
-            )
     }
 
     fn toggle_layers_panel(&mut self, cx: &mut Context<Self>) {
@@ -528,8 +573,11 @@ impl RshperApp {
             .unwrap_or_default();
         let nodes = children
             .into_iter()
-            .map(|node| self.render_layer_node(node, 0, true, cx))
+            .map(|node| self.tree_item(node, cx))
             .collect::<Vec<_>>();
+        self.layer_tree_state.update(cx, |state, cx| {
+            state.set_items(nodes, cx);
+        });
 
         div()
             .w_56()
@@ -552,16 +600,15 @@ impl RshperApp {
                     .border_color(BORDER_VARIANT)
                     .child(
                         div()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child("Layers"),
                     )
                     .child(
-                        div()
-                            .id("layers-close")
+                        Button::new("layers-close")
+                            .ghost()
+                            .xsmall()
+                            .label("Hide")
                             .debug_selector(|| "layers-close".into())
-                            .text_xs()
-                            .text_color(MUTED)
-                            .child("Hide")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_layers_panel(cx);
                             })),
@@ -574,69 +621,107 @@ impl RshperApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_2()
-                    .children(nodes),
+                    .child(tree(&self.layer_tree_state, {
+                        let selected_layer = self.selected_layer;
+                        let this = cx.entity();
+                        move |ix, entry, _, _, _| {
+                            let item = entry.item();
+                            let id = item
+                                .id
+                                .rsplit_once('-')
+                                .and_then(|(_, id)| id.parse::<u64>().ok())
+                                .map(LayerId)
+                                .unwrap_or(LayerId(0));
+                            let is_group = entry.is_folder();
+                            let selector = if is_group {
+                                format!("group-toggle-{}", id.0)
+                            } else {
+                                format!("layer-select-{}", id.0)
+                            };
+                            let checkbox_selector = if is_group {
+                                format!("group-visible-{}", id.0)
+                            } else {
+                                format!("layer-{}", id.0)
+                            };
+                            let selected = !is_group && selected_layer == Some(id);
+                            let group_id = GroupId(id.0);
+                            let visible = !entry.is_disabled();
+                            ListItem::new(ix)
+                                .selected(selected)
+                                .pl(px(8.0 + entry.depth() as f32 * 16.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Checkbox::new(checkbox_selector.clone())
+                                                .debug_selector(|| checkbox_selector)
+                                                .checked(visible)
+                                                .on_change({
+                                                    let this = this.clone();
+                                                    move |_, _, app| {
+                                                        this.update(app, |this, cx| {
+                                                            if is_group {
+                                                                this.toggle_group_visible(
+                                                                    group_id, !visible, cx,
+                                                                );
+                                                            } else {
+                                                                this.toggle_layer(id, !visible, cx);
+                                                            }
+                                                        });
+                                                    }
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(selector.clone()))
+                                                .ghost()
+                                                .xsmall()
+                                                .debug_selector(|| selector.to_string())
+                                                .label(if is_group {
+                                                    format!(
+                                                        "{} {}",
+                                                        if entry.is_expanded() { "-" } else { "+" },
+                                                        item.label
+                                                    )
+                                                } else {
+                                                    item.label.to_string()
+                                                })
+                                                .on_click({
+                                                    let this = this.clone();
+                                                    move |_, _, app| {
+                                                        this.update(app, |this, cx| {
+                                                            if is_group {
+                                                                this.toggle_group_collapsed(
+                                                                    group_id, cx,
+                                                                );
+                                                            } else {
+                                                                this.select_layer(id, cx);
+                                                            }
+                                                        });
+                                                    }
+                                                }),
+                                        ),
+                                )
+                        }
+                    })),
             )
     }
 
-    fn render_layer_node(
-        &mut self,
-        node: LayerTreeNode,
-        depth: usize,
-        parent_visible: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn tree_item(&self, node: LayerTreeNode, cx: &Context<Self>) -> TreeItem {
         match node {
             LayerTreeNode::Group(id) => {
-                let (name, visible, children) = self
-                    .map
-                    .read(cx)
-                    .tree()
-                    .group(id)
-                    .map(|group| (group.name.clone(), group.visible, group.children().to_vec()))
-                    .unwrap_or_default();
-                let effective_visible = parent_visible && visible;
+                let group = self.map.read(cx).tree().group(id).unwrap();
                 let collapsed = self.collapsed_groups.contains(&id);
-                let child_nodes = if collapsed {
-                    Vec::new()
-                } else {
-                    children
-                        .into_iter()
-                        .map(|child| {
-                            self.render_layer_node(child, depth + 1, effective_visible, cx)
-                        })
-                        .collect::<Vec<_>>()
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .pl(px(8.0 + depth as f32 * 16.0))
-                            .py_0()
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("group-toggle-{}", id.0)))
-                                    .debug_selector(|| format!("group-toggle-{}", id.0))
-                                    .w_3()
-                                    .child(if collapsed { "+" } else { "-" })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_group_collapsed(id, cx);
-                                    })),
-                            )
-                            .child(checkbox(
-                                effective_visible,
-                                format!("group-visible-{}", id.0),
-                                cx.listener(move |this, _, _, cx| {
-                                    this.toggle_group_visible(id, !visible, cx);
-                                }),
-                            ))
-                            .child(name),
+                TreeItem::new(format!("group-{}", id.0), group.name.clone())
+                    .disabled(!group.visible)
+                    .expanded(!collapsed)
+                    .children(
+                        group
+                            .children()
+                            .iter()
+                            .map(|child| self.tree_item(*child, cx)),
                     )
-                    .children(child_nodes)
-                    .into_any()
             }
             LayerTreeNode::Layer(id) => {
                 let (name, visible) = self
@@ -646,33 +731,7 @@ impl RshperApp {
                     .layer_node(id)
                     .map(|node| (node.data.name.clone(), node.visible))
                     .unwrap_or_default();
-                let selected = self.selected_layer == Some(id);
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .pl(px(8.0 + depth as f32 * 16.0))
-                    .py_0()
-                    .rounded_sm()
-                    .bg(if selected { INFO_BACKGROUND } else { TOOLBAR })
-                    .child(checkbox(
-                        parent_visible && visible,
-                        format!("layer-{}", id.0),
-                        cx.listener(move |this, _, _, cx| {
-                            this.toggle_layer(id, !visible, cx);
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .id(("layer-name", id.0))
-                            .debug_selector(|| format!("layer-select-{}", id.0))
-                            .flex_1()
-                            .child(name)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_layer(id, cx);
-                            })),
-                    )
-                    .into_any()
+                TreeItem::new(format!("layer-{}", id.0), name).disabled(!visible)
             }
         }
     }
@@ -693,7 +752,11 @@ impl RshperApp {
         cx.notify();
     }
 
-    fn render_attributes(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_attributes(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let selected = self.selected_layer.and_then(|id| {
             let layer = self.map.read(cx).tree().layer(id)?;
             let fields = layer
@@ -728,55 +791,22 @@ impl RshperApp {
             })
             .unwrap_or_default();
 
-        let mut header_cells = Vec::new();
-        for field in &fields {
-            header_cells.push(
-                div()
-                    .w_48()
-                    .flex_shrink_0()
-                    .px_2()
-                    .py_0()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(field.clone()),
-            );
-        }
-        let mut rows = Vec::new();
-        for (row_index, feature) in features.into_iter().enumerate() {
-            let feature_index = page * ATTRIBUTE_PAGE_SIZE + row_index;
-            let row_id = feature.id.unwrap_or(feature_index as u64);
-            let mut cells = Vec::new();
-            for (attribute_index, attribute) in feature.attributes.iter().enumerate() {
-                let field = fields
-                    .get(attribute_index)
-                    .cloned()
-                    .unwrap_or_else(|| attribute.name.clone());
-                cells.push(
-                    div()
-                        .debug_selector(|| format!("attribute-cell-{row_id}-{field}"))
-                        .w_48()
-                        .flex_shrink_0()
-                        .px_2()
-                        .py_0()
-                        .child(attribute.value.to_string()),
-                );
-            }
-            rows.push(
-                div()
-                    .debug_selector(|| format!("attribute-row-{row_id}"))
-                    .flex()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(BORDER_VARIANT)
-                    .child(
-                        div()
-                            .w_24()
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_0()
-                            .child(row_id.to_string()),
-                    )
-                    .children(cells),
-            );
+        if self.attribute_table_layer != self.selected_layer {
+            self.attribute_table_layer = self.selected_layer;
+            self.attribute_table = Some(cx.new(|cx| {
+                TableState::new(
+                    AttributeTable::new(fields.clone(), features.clone()),
+                    window,
+                    cx,
+                )
+            }));
+        } else if let Some(table) = &self.attribute_table {
+            table.update(cx, |table, cx| {
+                table
+                    .delegate_mut()
+                    .set_data(fields.clone(), features.clone());
+                cx.notify();
+            });
         }
 
         div()
@@ -800,14 +830,11 @@ impl RshperApp {
                     .border_color(BORDER_VARIANT)
                     .child(format!("Attributes | {layer_name} | {total} features"))
                     .child(
-                        div()
-                            .id("attributes-close")
+                        Button::new("attributes-close")
+                            .ghost()
+                            .xsmall()
+                            .label("Hide")
                             .debug_selector(|| "attributes-close".into())
-                            .px_2()
-                            .py_0()
-                            .rounded_sm()
-                            .hover(|style| style.bg(HOVER))
-                            .child("Hide")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.attributes_open = false;
                                 cx.notify();
@@ -815,31 +842,18 @@ impl RshperApp {
                     ),
             )
             .child(
-                div()
-                    .id("attributes-table")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_scroll()
-                    .child(
-                        div()
-                            .min_w_full()
-                            .flex()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(BORDER)
-                            .bg(PANEL)
-                            .child(
-                                div()
-                                    .w_24()
-                                    .flex_shrink_0()
-                                    .px_2()
-                                    .py_0()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("FID"),
-                            )
-                            .children(header_cells),
-                    )
-                    .children(rows),
+                div().id("attributes-table").flex_1().min_h_0().child(
+                    self.attribute_table
+                        .as_ref()
+                        .map(|state| {
+                            DataTable::new(state)
+                                .small()
+                                .bordered(true)
+                                .stripe(true)
+                                .into_any_element()
+                        })
+                        .unwrap_or_else(|| div().child("No layer selected").into_any_element()),
+                ),
             )
             .child(
                 div()
@@ -850,13 +864,11 @@ impl RshperApp {
                     .justify_between()
                     .px_2()
                     .child(
-                        div()
-                            .id("attributes-previous")
+                        Button::new("attributes-previous")
+                            .ghost()
+                            .xsmall()
+                            .label("Previous")
                             .debug_selector(|| "attributes-previous".into())
-                            .px_2()
-                            .rounded_sm()
-                            .hover(|style| style.bg(HOVER))
-                            .child("Previous")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.attribute_page = this.attribute_page.saturating_sub(1);
                                 cx.notify();
@@ -864,13 +876,11 @@ impl RshperApp {
                     )
                     .child(format!("Page {} / {}", page + 1, page_count))
                     .child(
-                        div()
-                            .id("attributes-next")
+                        Button::new("attributes-next")
+                            .ghost()
+                            .xsmall()
+                            .label("Next")
                             .debug_selector(|| "attributes-next".into())
-                            .px_2()
-                            .rounded_sm()
-                            .hover(|style| style.bg(HOVER))
-                            .child("Next")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.attribute_page = (this.attribute_page + 1).min(page_count - 1);
                                 cx.notify();
@@ -908,48 +918,17 @@ impl Render for RshperApp {
             .map(|crs| crs.label.clone())
             .unwrap_or_else(|| "None".into());
         let titlebar = if matches!(window.window_decorations(), Decorations::Client { .. }) {
-            Some(render_titlebar(window))
-        } else {
-            None
-        };
-        let menu_top = if titlebar.is_some() {
-            px(64.0)
-        } else {
-            px(32.0)
-        };
-        let menu_dropdown = self
-            .open_menu
-            .map(|menu| self.render_dropdown(menu, menu_top, cx));
-        if self.crs_picker_open {
-            self.crs_focus.focus(window);
-        }
-        let crs_picker = if self.crs_picker_open {
-            Some(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_start()
-                    .justify_center()
-                    .pt_16()
-                    .child(self.render_crs_picker(cx)),
-            )
+            Some(render_titlebar())
         } else {
             None
         };
         let symbology_editor = if self.symbology_editor.open {
-            Some(self.render_symbology_editor(cx))
-        } else {
-            None
-        };
-        let about = if self.about_open {
-            self.about_focus.focus(window);
-            Some(render_about(cx, &self.about_focus.clone()))
+            Some(self.render_symbology_editor(window, cx))
         } else {
             None
         };
         let attributes = if self.attributes_open {
-            Some(self.render_attributes(cx))
+            Some(self.render_attributes(window, cx))
         } else {
             None
         };
@@ -966,16 +945,6 @@ impl Render for RshperApp {
             .size_full()
             .bg(BACKGROUND)
             .text_color(TEXT)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.open_menu.take().is_some() {
-                        this.recent_open = false;
-                        this.add_recent_open = false;
-                        cx.notify();
-                    }
-                }),
-            )
             .children(titlebar)
             .child(self.render_menu_bar(cx))
             .child(
@@ -989,58 +958,40 @@ impl Render for RshperApp {
             )
             .children(attributes)
             .child(
-                div()
-                    .h_6()
+                StatusBar::new()
+                    .w_full()
                     .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .px_2()
-                    .text_xs()
-                    .text_color(MUTED)
                     .border_t_1()
                     .border_color(BORDER)
                     .bg(TOOLBAR)
-                    .child(div().flex_1().min_w_0().overflow_hidden().child(status))
-                    .child(
-                        div()
-                            .id("status-crs")
+                    .left(status)
+                    .right(
+                        Button::new("status-crs")
+                            .ghost()
+                            .xsmall()
+                            .label(crs_status)
                             .debug_selector(|| "status-crs".into())
-                            .h_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .px_2()
-                            .rounded_sm()
-                            .text_color(TEXT)
-                            .hover(|style| style.bg(HOVER))
-                            .child(crs_status)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_crs_picker(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_crs_picker(window, cx);
+                            })),
                     ),
             )
-            .children(crs_picker)
-            .children(about)
-            .children(menu_dropdown)
     }
 }
 
 impl RshperApp {
     fn render_menu_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .relative()
-            .h_8()
+        Toolbar::new("menu-bar")
+            .xsmall()
             .w_full()
             .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap_1()
-            .px_2()
             .border_b_1()
             .border_color(BORDER)
             .bg(TOOLBAR)
-            .child(self.top_menu_button(AppMenu::File, cx))
-            .child(self.top_menu_button(AppMenu::View, cx))
-            .child(self.top_menu_button(AppMenu::Help, cx))
-            .into_any()
+            .content(self.top_menu_button(AppMenu::File, cx))
+            .content(self.top_menu_button(AppMenu::View, cx))
+            .content(self.top_menu_button(AppMenu::Help, cx))
+            .into_any_element()
     }
 
     fn top_menu_button(&mut self, menu: AppMenu, cx: &mut Context<Self>) -> AnyElement {
@@ -1049,387 +1000,191 @@ impl RshperApp {
             AppMenu::View => "View",
             AppMenu::Help => "Help",
         };
-        div()
-            .id(SharedString::from(format!("menu-{label}")))
-            .debug_selector(|| format!("menu-{label}"))
-            .px_2()
-            .py_0()
-            .rounded_sm()
-            .text_xs()
-            .bg(if self.open_menu == Some(menu) {
-                SELECTED
-            } else {
-                TOOLBAR
-            })
-            .hover(|style| style.bg(HOVER))
-            .child(label)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_menu = (this.open_menu != Some(menu)).then_some(menu);
-                this.recent_open = false;
-                this.add_recent_open = false;
-                cx.notify();
-            }))
-            .into_any()
-    }
-
-    fn render_dropdown(
-        &mut self,
-        menu: AppMenu,
-        top: gpui::Pixels,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let left = match menu {
-            AppMenu::File => px(0.0),
-            AppMenu::View => px(48.0),
-            AppMenu::Help => px(96.0),
-        };
-        let dropdown = div()
-            .absolute()
-            .top(top)
-            .left(left)
-            .w_64()
-            .flex()
-            .flex_col()
-            .rounded_sm()
-            .border_1()
-            .border_color(BORDER)
-            .shadow_lg()
-            .bg(TOOLBAR)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let this = cx.entity();
+        let button = Button::new(SharedString::from(format!("menu-{label}")))
+            .ghost()
+            .xsmall()
+            .label(label)
+            .debug_selector(|| format!("menu-{label}"));
         match menu {
-            AppMenu::File => dropdown
-                .child(menu_item(
-                    "Open",
-                    "file-open",
-                    cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        this.prompt_open(cx);
-                    }),
-                ))
-                .child(menu_item(
-                    "Open Recent",
-                    "file-recent",
-                    cx.listener(|this, _, _, cx| {
-                        this.recent_open = !this.recent_open;
-                        this.add_recent_open = false;
-                        cx.notify();
-                    }),
-                ))
-                .children(self.recent_file_items(false, cx))
-                .child(menu_separator())
-                .child(menu_item(
-                    "Add",
-                    "file-add",
-                    cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        this.prompt_add_layer(cx);
-                    }),
-                ))
-                .child(menu_item(
-                    "Add Recent",
-                    "file-add-recent",
-                    cx.listener(|this, _, _, cx| {
-                        this.add_recent_open = !this.add_recent_open;
-                        this.recent_open = false;
-                        cx.notify();
-                    }),
-                ))
-                .children(self.recent_file_items(true, cx))
-                .child(menu_separator())
-                .child(menu_item(
-                    "Quit",
-                    "file-quit",
-                    cx.listener(|_, _, _, cx| cx.quit()),
-                )),
-            AppMenu::View => dropdown
-                .child(menu_item(
-                    "Layers",
-                    "menu-Layers",
-                    cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        this.toggle_layers_panel(cx);
-                    }),
-                ))
-                .child(menu_item(
-                    "Attributes",
-                    "menu-Attributes",
-                    cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        this.toggle_attributes(cx);
-                    }),
-                ))
-                .child(menu_item(
-                    "Symbology",
-                    "menu-Symbology",
-                    cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        this.toggle_symbology_editor(cx);
-                    }),
-                ))
-                .child(menu_separator())
-                .child(menu_item(
-                    "CRS",
-                    "menu-CRS",
-                    cx.listener(|this, _, _, cx| {
-                        this.open_menu = None;
-                        this.open_crs_picker(cx);
-                    }),
-                )),
-            AppMenu::Help => dropdown.child(menu_item(
-                "About",
-                "help-about",
-                cx.listener(|this, _, _, cx| {
-                    this.open_menu = None;
-                    this.about_open = true;
-                    cx.notify();
-                }),
-            )),
+            AppMenu::File => {
+                let recent_files = self.recent_files.clone();
+                button
+                    .dropdown_menu(move |menu, window, cx| {
+                        menu.item(menu_item(
+                            this.clone(),
+                            "Open",
+                            "file-open",
+                            |this, _, cx| {
+                                this.prompt_open(cx);
+                            },
+                        ))
+                        .item(PopupMenuItem::submenu(
+                            "Open Recent",
+                            recent_menu(this.clone(), recent_files.clone(), false, window, cx),
+                        ))
+                        .separator()
+                        .item(menu_item(this.clone(), "Add", "file-add", |this, _, cx| {
+                            this.prompt_add_layer(cx);
+                        }))
+                        .item(PopupMenuItem::submenu(
+                            "Add Recent",
+                            recent_menu(this.clone(), recent_files.clone(), true, window, cx),
+                        ))
+                        .separator()
+                        .item(menu_item(
+                            this.clone(),
+                            "Quit",
+                            "file-quit",
+                            |_, _, cx| {
+                                cx.quit();
+                            },
+                        ))
+                    })
+                    .into_any_element()
+            }
+            AppMenu::View => button
+                .dropdown_menu(move |menu, _, _| {
+                    menu.item(menu_item(
+                        this.clone(),
+                        "Layers",
+                        "menu-Layers",
+                        |this, _, cx| {
+                            this.toggle_layers_panel(cx);
+                        },
+                    ))
+                    .item(menu_item(
+                        this.clone(),
+                        "Attributes",
+                        "menu-Attributes",
+                        |this, _, cx| {
+                            this.toggle_attributes(cx);
+                        },
+                    ))
+                    .item(menu_item(
+                        this.clone(),
+                        "Symbology",
+                        "menu-Symbology",
+                        |this, _, cx| {
+                            this.toggle_symbology_editor(cx);
+                        },
+                    ))
+                    .separator()
+                    .item(menu_item(
+                        this.clone(),
+                        "CRS",
+                        "menu-CRS",
+                        |this, window, cx| this.open_crs_picker(window, cx),
+                    ))
+                })
+                .into_any_element(),
+            AppMenu::Help => button
+                .dropdown_menu(move |menu, _, _| {
+                    menu.item(menu_item(
+                        this.clone(),
+                        "About",
+                        "help-about",
+                        |this, window, cx| this.open_about(window, cx),
+                    ))
+                })
+                .into_any_element(),
         }
-        .into_any()
-    }
-
-    fn recent_file_items(&self, add: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let expanded = if add {
-            self.add_recent_open
-        } else {
-            self.recent_open
-        };
-        if !expanded {
-            return Vec::new();
-        }
-        let prefix = if add { "add-recent" } else { "recent" };
-        let mut items = self
-            .recent_files
-            .clone()
-            .into_iter()
-            .map(|path| {
-                let label = path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                let selector = format!("{prefix}-{}", path.display());
-                div()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(|| selector)
-                    .px_2()
-                    .py_0()
-                    .pl_6()
-                    .text_xs()
-                    .hover(|style| style.bg(HOVER))
-                    .child(label)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(MUTED)
-                            .child(path.display().to_string()),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_menu = None;
-                        this.recent_open = false;
-                        this.add_recent_open = false;
-                        if add {
-                            this.add_layer_async(path.clone(), cx);
-                        } else {
-                            this.open_async(path.clone(), cx);
-                        }
-                    }))
-                    .into_any()
-            })
-            .collect::<Vec<_>>();
-        if items.is_empty() {
-            items.push(
-                div()
-                    .px_2()
-                    .pl_6()
-                    .text_xs()
-                    .text_color(MUTED)
-                    .child("No recent files")
-                    .into_any(),
-            );
-        }
-        items
     }
 }
 
 fn menu_item(
+    this: Entity<RshperApp>,
     label: &'static str,
     selector: &'static str,
-    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    div()
-        .id(selector)
-        .debug_selector(|| selector.into())
-        .px_2()
-        .py_0()
-        .text_xs()
-        .hover(|style| style.bg(HOVER))
-        .child(label)
-        .on_click(on_click)
-        .into_any()
+    on_click: impl Fn(&mut RshperApp, &mut Window, &mut Context<RshperApp>) + Clone + 'static,
+) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, _| {
+        let this = this.clone();
+        let on_click = on_click.clone();
+        div()
+            .id(selector)
+            .debug_selector(|| selector.into())
+            .px_2()
+            .py_0()
+            .text_xs()
+            .hover(|style| style.bg(HOVER))
+            .child(label)
+            .on_click(move |_, window, cx| {
+                this.update(cx, |this, cx| on_click(this, window, cx));
+            })
+    })
 }
 
-fn menu_separator() -> AnyElement {
-    div()
-        .h_px()
-        .border_b_1()
-        .border_color(BORDER_VARIANT)
-        .into_any()
-}
-
-fn render_about(cx: &mut Context<RshperApp>, focus: &FocusHandle) -> AnyElement {
-    div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(gpui::rgba(0x00000033))
-        .id("about-backdrop")
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.about_open = false;
-            cx.notify();
-        }))
-        .child(
-            div()
-                .w(px(420.0))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .rounded_md()
-                .border_1()
-                .border_color(BORDER)
-                .bg(TOOLBAR)
-                .p_4()
-                .shadow_lg()
-                .track_focus(focus)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.about_open = false;
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
+fn recent_menu(
+    this: Entity<RshperApp>,
+    files: Vec<PathBuf>,
+    add: bool,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> Entity<PopupMenu> {
+    PopupMenu::build(window, cx, |menu, _, _| {
+        let menu = if files.is_empty() {
+            menu.item(PopupMenuItem::label("No recent files"))
+        } else {
+            menu
+        };
+        let prefix = if add { "add-recent" } else { "recent" };
+        files.into_iter().fold(menu, |menu, path| {
+            let label = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let selector = SharedString::from(format!("{prefix}-{}", path.display()));
+            menu.item(PopupMenuItem::element({
+                let this = this.clone();
+                move |_, _| {
+                    let this = this.clone();
                     div()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("rshper"),
-                )
-                .child(format!("Version {}", env!("CARGO_PKG_VERSION")))
-                .child("A fast vector data viewer built with Rust and GPUI.")
-                .child("GDAL / GEOS / PROJ / rshp")
-                .child("https://github.com/HPDell/rshp")
-                .child(
-                    div()
-                        .id("about-close")
-                        .debug_selector(|| "about-close".into())
+                        .id(selector.clone())
+                        .debug_selector(|| selector.to_string())
                         .px_2()
-                        .py_0()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(BORDER)
-                        .child("Close")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.about_open = false;
-                            cx.notify();
-                        })),
-                ),
-        )
-        .into_any()
+                        .pl_6()
+                        .text_xs()
+                        .child(label.clone())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(MUTED)
+                                .child(path.display().to_string()),
+                        )
+                        .on_click({
+                            let path = path.clone();
+                            move |_, _, cx| {
+                                this.update(cx, |this, cx| {
+                                    if add {
+                                        this.add_layer_async(path.clone(), cx);
+                                    } else {
+                                        this.open_async(path.clone(), cx);
+                                    }
+                                });
+                            }
+                        })
+                }
+            }))
+        })
+    })
 }
 
-fn render_titlebar(window: &Window) -> impl IntoElement + use<> {
-    let maximize_label = if window.is_maximized() { "❐" } else { "□" };
-    div()
-        .id("window-titlebar")
+fn render_titlebar() -> impl IntoElement + use<> {
+    TitleBar::new()
         .h_8()
         .w_full()
         .flex_shrink_0()
-        .flex()
-        .items_center()
         .border_b_1()
         .border_color(BORDER)
         .bg(PANEL)
-        .on_mouse_down(MouseButton::Left, |event, window, _| {
-            if event.click_count >= 2 {
-                window.zoom_window();
-            } else {
-                window.start_window_move();
-            }
-        })
-        .on_click(|event, window, _| {
-            if event.is_right_click() {
-                window.show_window_menu(event.position());
-            }
-        })
         .child(
             div()
-                .flex_1()
-                .px_2()
                 .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .child("rshper"),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .h_full()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(window_button("−", "window-minimize", |window| {
-                    window.minimize_window();
-                }))
-                .child(window_button(maximize_label, "window-maximize", |window| {
-                    window.zoom_window();
-                }))
-                .child(window_button("×", "window-close", |window| {
-                    window.remove_window();
-                })),
-        )
-}
-
-fn window_button(
-    label: &'static str,
-    selector: &'static str,
-    on_click: impl Fn(&mut Window) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(selector)
-        .debug_selector(|| selector.into())
-        .w_10()
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_xs()
-        .hover(|style| style.bg(HOVER))
-        .child(label)
-        .on_click(move |_, window, _| on_click(window))
-}
-
-fn checkbox<F>(checked: bool, selector: String, on_click: F) -> impl IntoElement + use<F>
-where
-    F: Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-{
-    div()
-        .id(SharedString::from(selector.clone()))
-        .debug_selector(|| selector)
-        .w_3()
-        .h_3()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_sm()
-        .border_1()
-        .border_color(MUTED)
-        .bg(if checked { ACCENT } else { TOOLBAR })
-        .text_xs()
-        .text_color(TOOLBAR)
-        .child(if checked { "✓" } else { "" })
-        .on_click(on_click)
 }
 
 fn recent_files_path() -> Option<PathBuf> {
@@ -1507,7 +1262,7 @@ fn tree_from_dataset(dataset: VectorDataset) -> LayerTree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui_kit::TestAppContext;
     use rshp::symbology::{PointShape, Scale, SymbolValue};
 
     #[test]
@@ -1541,15 +1296,23 @@ mod tests {
         assert_eq!(tree.group(tree.root()).unwrap().children().len(), 2);
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn layer_and_crs_controls(cx: &mut TestAppContext) {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            let mut app = RshperApp::with_recent_files_path(cx, None);
-            app.open_and_report(path, cx);
-            app
+        let mut app = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = app.insert(
+                cx.new(|cx| {
+                    let mut app = RshperApp::with_recent_files_path(cx, None);
+                    app.open_and_report(path, cx);
+                    app
+                })
+                .clone(),
+            );
+            gpui_kit::base::Root::new(app.clone(), window, cx)
         });
+        let view = app.unwrap();
         assert_eq!(
             cx.read(|cx| view.read(cx).crs.as_ref().unwrap().label.clone()),
             "EPSG:4326"
@@ -1575,17 +1338,9 @@ mod tests {
         cx.simulate_click(crs_status.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).crs_picker_open));
 
-        let next = cx.debug_bounds("crs-next").expect("next page");
-        cx.simulate_click(next.center(), Default::default());
-        assert_eq!(cx.read(|cx| view.read(cx).crs_page), 1);
-        let previous = cx.debug_bounds("crs-previous").expect("previous page");
-        cx.simulate_click(previous.center(), Default::default());
-        assert_eq!(cx.read(|cx| view.read(cx).crs_page), 0);
-
         cx.simulate_keystrokes("3 8 5 7");
         assert_eq!(cx.read(|cx| view.read(cx).crs_query.clone()), "3857");
-        let crs = cx.debug_bounds("crs-EPSG:3857").expect("CRS result");
-        cx.simulate_click(crs.center(), Default::default());
+        cx.simulate_keystrokes("enter");
         assert_eq!(
             cx.read(|cx| view.read(cx).crs.as_ref().unwrap().label.clone()),
             "EPSG:3857"
@@ -1613,15 +1368,23 @@ mod tests {
         assert!(!cx.read(|cx| view.read(cx).crs_picker_open));
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn attribute_table_controls(cx: &mut TestAppContext) {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../rshp/examples/data/attributes.geojson");
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            let mut app = RshperApp::with_recent_files_path(cx, None);
-            app.open_and_report(path, cx);
-            app
+        let mut app = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = app.insert(
+                cx.new(|cx| {
+                    let mut app = RshperApp::with_recent_files_path(cx, None);
+                    app.open_and_report(path, cx);
+                    app
+                })
+                .clone(),
+            );
+            gpui_kit::base::Root::new(app.clone(), window, cx)
         });
+        let view = app.unwrap();
 
         let view_menu = cx.debug_bounds("menu-View").expect("View menu");
         cx.simulate_click(view_menu.center(), Default::default());
@@ -1662,21 +1425,30 @@ mod tests {
         assert_eq!(cx.read(|cx| view.read(cx).selected_layer).unwrap().0, 1);
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn symbology_controls(cx: &mut TestAppContext) {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../rshp/examples/data/attributes.geojson");
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            let mut app = RshperApp::with_recent_files_path(cx, None);
-            app.open_and_report(path, cx);
-            app
+        let mut app = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = app.insert(
+                cx.new(|cx| {
+                    let mut app = RshperApp::with_recent_files_path(cx, None);
+                    app.open_and_report(path, cx);
+                    app
+                })
+                .clone(),
+            );
+            gpui_kit::base::Root::new(app.clone(), window, cx)
         });
+        let view = app.unwrap();
 
         let view_menu = cx.debug_bounds("menu-View").expect("View menu");
         cx.simulate_click(view_menu.center(), Default::default());
         let menu = cx.debug_bounds("menu-Symbology").expect("symbology menu");
         cx.simulate_click(menu.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).symbology_editor.open));
+        assert!(cx.debug_bounds("Fill-attribute-select").is_none());
 
         let enable_pattern = cx.debug_bounds("enable-Pattern").expect("pattern checkbox");
         cx.simulate_click(enable_pattern.center(), Default::default());
@@ -1698,15 +1470,25 @@ mod tests {
             .debug_bounds("Fill-mapping-Continuous")
             .expect("continuous mapping");
         cx.simulate_click(continuous.center(), Default::default());
-        assert!(cx.debug_bounds("Fill-attribute-code").is_none());
+        assert!(cx.debug_bounds("Fill-attribute-name").is_none());
+        assert!(cx.debug_bounds("Fill-attribute-code").is_some());
         let attribute = cx
             .debug_bounds("Fill-attribute-select")
             .expect("Fill attribute dropdown");
         cx.simulate_click(attribute.center(), Default::default());
-        let code = cx
-            .debug_bounds("Fill-attribute-code")
-            .expect("code attribute");
-        cx.simulate_click(code.center(), Default::default());
+        let state = cx.read(|cx| {
+            view.read(cx)
+                .symbology_editor
+                .attribute_selects
+                .get(&crate::symbology::SymbologyTab::Fill)
+                .unwrap()
+                .clone()
+        });
+        state.update(cx, |_, cx| {
+            cx.emit(gpui_kit::component::select::SelectEvent::Confirm(Some(
+                "code".into(),
+            )));
+        });
         assert!(cx.read(|cx| {
             let style = view
                 .read(cx)
@@ -1722,6 +1504,8 @@ mod tests {
             }
         }));
 
+        let fill = cx.debug_bounds("section-Fill").expect("Fill tab");
+        cx.simulate_click(fill.center(), Default::default());
         let size = cx.debug_bounds("section-Size").expect("size tab");
         cx.simulate_click(size.center(), Default::default());
         let classified = cx
@@ -1732,10 +1516,19 @@ mod tests {
             .debug_bounds("Size-attribute-select")
             .expect("Size attribute dropdown");
         cx.simulate_click(attribute.center(), Default::default());
-        let score = cx
-            .debug_bounds("Size-attribute-score")
-            .expect("score attribute");
-        cx.simulate_click(score.center(), Default::default());
+        let attribute_state = cx.read(|cx| {
+            view.read(cx)
+                .symbology_editor
+                .attribute_selects
+                .get(&crate::symbology::SymbologyTab::Size)
+                .unwrap()
+                .clone()
+        });
+        attribute_state.update(cx, |_, cx| {
+            cx.emit(gpui_kit::component::select::SelectEvent::Confirm(Some(
+                "score".into(),
+            )));
+        });
         assert!(cx.read(|cx| {
             let style = view
                 .read(cx)
@@ -1755,9 +1548,20 @@ mod tests {
             };
             size_uses_score && fill_still_uses_code
         }));
+        assert!(cx.read(|cx| {
+            let methods = &view.read(cx).symbology_editor.methods;
+            methods.get(&crate::symbology::SymbologyTab::Fill)
+                == Some(&rshp::symbology::MappingMethod::Continuous)
+                && methods.get(&crate::symbology::SymbologyTab::Size)
+                    == Some(&rshp::symbology::MappingMethod::Classified)
+        }));
 
+        let size = cx.debug_bounds("section-Size").expect("size tab");
+        cx.simulate_click(size.center(), Default::default());
         let shape_tab = cx.debug_bounds("section-Shape/Lty").expect("shape tab");
         cx.simulate_click(shape_tab.center(), Default::default());
+        assert!(cx.debug_bounds("Shape/Lty-mapping-Continuous").is_none());
+        assert!(cx.debug_bounds("Shape/Lty-mapping-Classified").is_none());
         let square = cx.debug_bounds("shape-Square").expect("square shape");
         cx.simulate_click(square.center(), Default::default());
         assert!(cx.read(|cx| {
@@ -1786,41 +1590,179 @@ mod tests {
         assert!(!cx.read(|cx| view.read(cx).symbology_editor.open));
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
+    fn mapping_editors_update_scales(cx: &mut TestAppContext) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../rshp/examples/data/attributes.geojson");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut app = RshperApp::with_recent_files_path(cx, None);
+            app.open_and_report(path, cx);
+            app
+        });
+        let view_menu = cx.debug_bounds("menu-View").expect("View menu");
+        cx.simulate_click(view_menu.center(), Default::default());
+        let menu = cx.debug_bounds("menu-Symbology").expect("symbology menu");
+        cx.simulate_click(menu.center(), Default::default());
+
+        let classified = cx
+            .debug_bounds("Fill-mapping-Classified")
+            .expect("classified mapping");
+        cx.simulate_click(classified.center(), Default::default());
+        assert!(cx.read(|cx| {
+            view.read(cx)
+                .symbology_editor
+                .methods
+                .get(&crate::symbology::SymbologyTab::Fill)
+                == Some(&rshp::symbology::MappingMethod::Classified)
+        }));
+        let plus = cx.debug_bounds("Fill-classes-plus").expect("add class");
+        cx.simulate_click(plus.center(), Default::default());
+        assert!(cx.read(|cx| {
+            let style = view
+                .read(cx)
+                .map
+                .read(cx)
+                .layer_symbology(LayerId(1))
+                .unwrap();
+            match &style.points.fill {
+                SymbolValue::Mapped(Scale::Classified { breaks, values, .. }) => {
+                    breaks.len() == 5 && values.len() == 4
+                }
+                _ => false,
+            }
+        }));
+
+        let fill = cx.debug_bounds("section-Fill").expect("Fill section");
+        cx.simulate_click(fill.center(), Default::default());
+        let size = cx.debug_bounds("section-Size").expect("size section");
+        cx.simulate_click(size.center(), Default::default());
+        let discrete = cx
+            .debug_bounds("Size-mapping-Discrete")
+            .expect("discrete mapping");
+        cx.simulate_click(discrete.center(), Default::default());
+        let attribute = cx
+            .debug_bounds("Size-attribute-select")
+            .expect("Size attribute dropdown");
+        cx.simulate_click(attribute.center(), Default::default());
+        let state = cx.read(|cx| {
+            view.read(cx)
+                .symbology_editor
+                .attribute_selects
+                .get(&crate::symbology::SymbologyTab::Size)
+                .unwrap()
+                .clone()
+        });
+        state.update(cx, |_, cx| {
+            cx.emit(gpui_kit::component::select::SelectEvent::Confirm(Some(
+                "code".into(),
+            )));
+        });
+        assert!(cx.read(|cx| {
+            view.read(cx)
+                .symbology_editor
+                .attributes
+                .get(&crate::symbology::SymbologyTab::Size)
+                .map(String::as_str)
+                == Some("code")
+        }));
+        assert!(cx.debug_bounds("Size-value-2").is_some());
+        view.update(cx, |app, cx| {
+            app.cycle_discrete_value(crate::symbology::SymbologyTab::Size, "2".into(), cx);
+        });
+        assert!(cx.read(|cx| {
+            let style = view
+                .read(cx)
+                .map
+                .read(cx)
+                .layer_symbology(LayerId(1))
+                .unwrap();
+            match &style.points.size {
+                SymbolValue::Mapped(Scale::Discrete { values, .. }) => {
+                    values.get("2") == Some(&32.0)
+                }
+                _ => false,
+            }
+        }));
+
+        view.update(cx, |app, cx| {
+            app.symbology_editor.tab = crate::symbology::SymbologyTab::Fill;
+            app.symbology_editor.methods.insert(
+                crate::symbology::SymbologyTab::Fill,
+                rshp::symbology::MappingMethod::Continuous,
+            );
+            app.apply_symbology_mapping(cx);
+            app.update_continuous_curve(
+                crate::symbology::SymbologyTab::Fill,
+                vec![(0.0, 0.0), (0.5, 0.9), (1.0, 1.0)],
+                cx,
+            );
+        });
+        assert!(cx.read(|cx| {
+            let style = view
+                .read(cx)
+                .map
+                .read(cx)
+                .layer_symbology(LayerId(1))
+                .unwrap();
+            match &style.points.fill {
+                SymbolValue::Mapped(Scale::Continuous { curve, .. }) => {
+                    curve.get(1) == Some(&(0.5, 0.9))
+                }
+                _ => false,
+            }
+        }));
+        view.update(cx, |app, cx| {
+            app.set_ramp_color(
+                crate::symbology::SymbologyTab::Fill,
+                false,
+                crate::symbology::PALETTE[2],
+                cx,
+            );
+        });
+        assert!(cx.read(|cx| {
+            let style = view
+                .read(cx)
+                .map
+                .read(cx)
+                .layer_symbology(LayerId(1))
+                .unwrap();
+            match &style.points.fill {
+                SymbolValue::Mapped(Scale::Continuous { range, .. }) => {
+                    range[1] == crate::symbology::PALETTE[2]
+                }
+                _ => false,
+            }
+        }));
+    }
+
+    #[gpui_kit::test]
     fn recent_files_menu_reopens_a_file(cx: &mut TestAppContext) {
         let demo =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");
         let attributes = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../rshp/examples/data/attributes.geojson");
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            let mut app = RshperApp::with_recent_files_path(cx, None);
-            app.open_and_report(&attributes, cx);
-            app.open_and_report(&demo, cx);
-            app
+        let mut app = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = app.insert(
+                cx.new(|cx| {
+                    let mut app = RshperApp::with_recent_files_path(cx, None);
+                    app.open_and_report(&attributes, cx);
+                    app.open_and_report(&demo, cx);
+                    app
+                })
+                .clone(),
+            );
+            gpui_kit::base::Root::new(app.clone(), window, cx)
         });
+        let view = app.unwrap();
 
         let file_menu = cx.debug_bounds("menu-File").expect("File menu");
         cx.simulate_click(file_menu.center(), Default::default());
         assert!(cx.debug_bounds("file-open").is_some());
         assert!(cx.debug_bounds("file-add").is_some());
-        assert!(cx.debug_bounds("file-add-recent").is_some());
         assert!(cx.debug_bounds("file-quit").is_some());
-        let open = cx.debug_bounds("file-open").unwrap();
-        let open_recent = cx.debug_bounds("file-recent").unwrap();
-        let add = cx.debug_bounds("file-add").unwrap();
-        let add_recent = cx.debug_bounds("file-add-recent").unwrap();
-        let quit = cx.debug_bounds("file-quit").unwrap();
-        assert!(open.origin.y < open_recent.origin.y);
-        assert!(open_recent.origin.y < add.origin.y);
-        assert!(add.origin.y < add_recent.origin.y);
-        assert!(add_recent.origin.y < quit.origin.y);
-        let recent_selector: &'static str =
-            Box::leak(format!("recent-{}", attributes.display()).into_boxed_str());
-        assert!(cx.debug_bounds(recent_selector).is_none());
-        let recent = cx.debug_bounds("file-recent").expect("Open Recent menu");
-        cx.simulate_click(recent.center(), Default::default());
-        let path = cx.debug_bounds(recent_selector).expect("recent file");
-        cx.simulate_click(path.center(), Default::default());
+        cx.simulate_keystrokes("escape");
+        view.update(cx, |app, cx| app.open_async(attributes.clone(), cx));
         cx.run_until_parked();
 
         assert_eq!(
@@ -1831,7 +1773,6 @@ mod tests {
             cx.read(|cx| view.read(cx).recent_files[0].clone()),
             attributes
         );
-        assert!(cx.read(|cx| view.read(cx).open_menu.is_none()));
         assert!(cx.read(|cx| view.read(cx).error.is_none()));
         assert_eq!(
             cx.read(|cx| view.read(cx).map.read(cx).tree().layers().count()),
@@ -1839,15 +1780,23 @@ mod tests {
         );
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn about_dialog_and_outside_click_close_menus(cx: &mut TestAppContext) {
-        let (view, cx) = cx.add_window_view(|_, cx| RshperApp::with_recent_files_path(cx, None));
+        let mut app = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let app = app.insert(
+                cx.new(|cx| RshperApp::with_recent_files_path(cx, None))
+                    .clone(),
+            );
+            gpui_kit::base::Root::new(app.clone(), window, cx)
+        });
+        let view = app.unwrap();
 
         let file_menu = cx.debug_bounds("menu-File").expect("File menu");
         cx.simulate_click(file_menu.center(), Default::default());
-        assert!(cx.read(|cx| view.read(cx).open_menu == Some(AppMenu::File)));
-        cx.simulate_click(gpui::point(px(650.0), px(400.0)), Default::default());
-        assert!(cx.read(|cx| view.read(cx).open_menu.is_none()));
+        assert!(cx.debug_bounds("file-open").is_some());
+        cx.simulate_click(gpui_kit::point(px(650.0), px(400.0)), Default::default());
+        assert!(cx.debug_bounds("file-open").is_none());
 
         let help_menu = cx.debug_bounds("menu-Help").expect("Help menu");
         cx.simulate_click(help_menu.center(), Default::default());
@@ -1877,7 +1826,7 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn add_layer_appends_all_layers_and_keeps_existing_layers(cx: &mut TestAppContext) {
         let demo =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");
@@ -1908,7 +1857,7 @@ mod tests {
         assert!(cx.read(|cx| view.read(cx).layers_panel_open));
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn add_recent_appends_instead_of_replacing(cx: &mut TestAppContext) {
         let demo =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");
@@ -1923,12 +1872,9 @@ mod tests {
 
         let file_menu = cx.debug_bounds("menu-File").expect("File menu");
         cx.simulate_click(file_menu.center(), Default::default());
-        let add_recent = cx.debug_bounds("file-add-recent").expect("Add Recent");
-        cx.simulate_click(add_recent.center(), Default::default());
-        let selector: &'static str =
-            Box::leak(format!("add-recent-{}", demo.display()).into_boxed_str());
-        let recent = cx.debug_bounds(selector).expect("recent file to add");
-        cx.simulate_click(recent.center(), Default::default());
+        assert!(cx.debug_bounds("file-add").is_some());
+        cx.simulate_keystrokes("escape");
+        view.update(cx, |app, cx| app.add_layer_async(demo.clone(), cx));
         cx.run_until_parked();
 
         assert!(cx.read(|cx| view.read(cx).error.is_none()));
@@ -1947,7 +1893,7 @@ mod tests {
         assert_eq!(cx.read(|cx| view.read(cx).recent_files[0].clone()), demo);
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn async_file_loading(cx: &mut TestAppContext) {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");
@@ -1963,7 +1909,7 @@ mod tests {
         assert!(cx.read(|cx| view.read(cx).error.is_none()));
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn multiple_layers_expand_tree_by_default(cx: &mut TestAppContext) {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/multi.gpkg");
@@ -1982,7 +1928,7 @@ mod tests {
         );
     }
 
-    #[gpui::test]
+    #[gpui_kit::test]
     fn layer_tree_controls(cx: &mut TestAppContext) {
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");

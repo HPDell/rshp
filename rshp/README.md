@@ -23,7 +23,7 @@
 - 线：`col`、`lwd`、`lty`、`col_alpha`、`linejoin`、`lineend`。
 - 面：上述边界参数，以及 `fill`、`fill_alpha`、`pattern`、`pattern_col`、`pattern_size`、`pattern_density`。
 
-`Scale::continuous` 用于连续插值，`Scale::classified` 用于断点分级，`Scale::discrete` 用于类别值映射。`PointShape::Image` 可加载 PNG、JPEG、GIF、WebP、BMP 或 TIFF 图片作为点符号。面图案支持 hatch、crosshatch 和 dots。
+`Scale::continuous` 用于线性连续插值，`Scale::continuous_with_curve` 用于分段线性曲线映射，`Scale::classified` 用于断点分级，`Scale::discrete` 用于类别值映射。`PointShape::Image` 可加载 PNG、JPEG、GIF、WebP、BMP 或 TIFF 图片作为点符号。面图案支持 hatch、crosshatch 和 dots。
 
 ```rust
 use rshp::symbology::{LayerSymbology, Scale, SymbolValue};
