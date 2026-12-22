@@ -813,6 +813,11 @@ impl Render for RshperApp {
                     .unwrap_or_else(|| "Open a vector file to begin".into())
             })
         };
+        let crs_status = self
+            .crs
+            .as_ref()
+            .map(|crs| crs.label.clone())
+            .unwrap_or_else(|| "None".into());
         let titlebar = if matches!(window.window_decorations(), Decorations::Client { .. }) {
             Some(render_titlebar(window))
         } else {
@@ -905,7 +910,22 @@ impl Render for RshperApp {
                     .border_t_1()
                     .border_color(BORDER)
                     .bg(TOOLBAR)
-                    .child(status),
+                    .child(div().flex_1().min_w_0().overflow_hidden().child(status))
+                    .child(
+                        div()
+                            .id("status-crs")
+                            .debug_selector(|| "status-crs".into())
+                            .h_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .px_2()
+                            .rounded_sm()
+                            .text_color(TEXT)
+                            .hover(|style| style.bg(HOVER))
+                            .child(crs_status)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_crs_picker(cx))),
+                    ),
             )
             .children(crs_picker)
             .children(about)
@@ -930,18 +950,6 @@ impl RshperApp {
             .child(self.top_menu_button(AppMenu::File, cx))
             .child(self.top_menu_button(AppMenu::View, cx))
             .child(self.top_menu_button(AppMenu::Help, cx))
-            .child(
-                div()
-                    .pl_2()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(
-                        self.crs
-                            .as_ref()
-                            .map(|crs| crs.label.clone())
-                            .unwrap_or_else(|| "Not set".into()),
-                    ),
-            )
             .into_any()
     }
 
@@ -1437,10 +1445,8 @@ mod tests {
             1
         );
 
-        let view_menu = cx.debug_bounds("menu-View").expect("View menu");
-        cx.simulate_click(view_menu.center(), Default::default());
-        let menu = cx.debug_bounds("menu-CRS").expect("CRS menu");
-        cx.simulate_click(menu.center(), Default::default());
+        let crs_status = cx.debug_bounds("status-crs").expect("status bar CRS");
+        cx.simulate_click(crs_status.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).crs_picker_open));
 
         let next = cx.debug_bounds("crs-next").expect("next page");
@@ -1474,6 +1480,7 @@ mod tests {
         );
         let view_menu = cx.debug_bounds("menu-View").expect("View menu");
         cx.simulate_click(view_menu.center(), Default::default());
+        let menu = cx.debug_bounds("menu-CRS").expect("CRS menu");
         cx.simulate_click(menu.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).crs_picker_open));
         cx.simulate_keystrokes("escape");

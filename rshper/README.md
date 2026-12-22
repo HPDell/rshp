@@ -21,6 +21,7 @@
 - 地图支持平移、滚轮缩放和 Fit；右下角提供 `+`、`-`、`Fit` 三个浮动按钮。
 - `Symbology`：地图右侧紧凑符号面板，按要素勾选并折叠参数分区。
 - 首次打开文件时采用第一个图层的 CRS，后续文件沿用当前显示 CRS。
+- 底部状态栏右侧显示当前 CRS（如 `EPSG:4326`，未设置时为 `None`），点击可打开 CRS 选择器。
 - 读取 PROJ 数据库，支持按编码、名称、地区和投影方法搜索全部 CRS，分页选择并重投影。
 
 ## 符号编辑
@@ -66,7 +67,7 @@ cargo run -p rshper -- rshp/examples/data/demo.geojson
 
 使用 `File > Open` 选择文件，或使用 `File > Open Recent` 展开最近文件列表；`File > Quit` 退出应用。`View` 菜单控制图层树、属性表和符号面板，并打开 CRS 选择器。`Help > About` 显示版本、技术栈和仓库地址，About 弹窗可按 `Esc` 关闭。
 
-点击 `View > CRS` 打开居中浮动的命令面板式坐标系选择器，输入编码、名称、地区或投影方法进行搜索，使用 `Previous` 和 `Next` 翻页，按 `Esc` 关闭。
+点击 `View > CRS` 或底部状态栏右侧的 CRS 标签，打开居中浮动的命令面板式坐标系选择器。输入编码、名称、地区或投影方法进行搜索，使用 `Previous` 和 `Next` 翻页，按 `Esc` 关闭。
 
 ![rshper CRS 命令面板](docs/images/crs-palette.png)
 
