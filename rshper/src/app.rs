@@ -36,6 +36,7 @@ pub struct RshperApp {
     recent_files: Vec<PathBuf>,
     recent_files_path: Option<PathBuf>,
     recent_open: bool,
+    add_recent_open: bool,
     about_open: bool,
     about_focus: FocusHandle,
     crs: Option<CrsInfo>,
@@ -81,6 +82,7 @@ impl RshperApp {
             recent_files,
             recent_files_path,
             recent_open: false,
+            add_recent_open: false,
             about_open: false,
             about_focus: cx.focus_handle(),
             crs: None,
@@ -144,6 +146,35 @@ impl RshperApp {
         .detach();
     }
 
+    fn add_layer_async(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.loading = true;
+        self.error = None;
+        let current_crs = self.crs.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { load_dataset(&path, current_crs.as_ref()) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.loading = false;
+                match result {
+                    Ok((dataset, selected_crs)) => {
+                        let path = dataset.path.clone();
+                        if let Err(error) =
+                            this.apply_added_dataset(&path, dataset, selected_crs, cx)
+                        {
+                            this.error = Some(error.to_string());
+                        }
+                    }
+                    Err(error) => this.error = Some(error.to_string()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn apply_dataset(
         &mut self,
         path: &Path,
@@ -159,28 +190,86 @@ impl RshperApp {
         self.collapsed_groups.clear();
         self.map.update(cx, |map, cx| map.set_tree(tree, cx));
         self.crs = Some(selected_crs);
+        self.remember_recent_file(path);
+        self.current_file = Some(path.to_path_buf());
+        self.loading = false;
+        self.error = None;
+    }
+
+    fn apply_added_dataset(
+        &mut self,
+        path: &Path,
+        dataset: VectorDataset,
+        selected_crs: CrsInfo,
+        cx: &mut Context<Self>,
+    ) -> Result<(), rshp::LayerTreeError> {
+        if self.map.read(cx).tree().layers().next().is_none() {
+            self.apply_dataset(path, dataset, selected_crs, cx);
+            return Ok(());
+        }
+        let mut first_added = None;
+        self.map.update(cx, |map, cx| {
+            let root = map.tree().root();
+            for (index, layer) in dataset.layers.into_iter().enumerate() {
+                let id = map.add_layer(root, layer, cx)?;
+                map.set_layer_visible(id, index == 0, cx)?;
+                if index == 0 {
+                    first_added = Some(id);
+                }
+            }
+            Ok::<(), rshp::LayerTreeError>(())
+        })?;
+        self.selected_layer = first_added;
+        self.layers_panel_open = self.map.read(cx).tree().layers().count() > 1;
+        self.attributes_open = false;
+        self.attribute_page = 0;
+        self.crs = Some(selected_crs);
+        self.remember_recent_file(path);
+        self.loading = false;
+        self.error = None;
+        Ok(())
+    }
+
+    fn remember_recent_file(&mut self, path: &Path) {
         self.recent_files.retain(|recent| recent != path);
         self.recent_files.insert(0, path.to_path_buf());
         self.recent_files.truncate(MAX_RECENT_FILES);
         if let Some(store) = &self.recent_files_path {
             save_recent_files(store, &self.recent_files);
         }
-        self.current_file = Some(path.to_path_buf());
-        self.loading = false;
-        self.error = None;
     }
 
     fn prompt_open(&mut self, cx: &mut Context<Self>) {
+        self.prompt_file(false, cx);
+    }
+
+    fn prompt_add_layer(&mut self, cx: &mut Context<Self>) {
+        self.prompt_file(true, cx);
+    }
+
+    fn prompt_file(&mut self, add_layer: bool, cx: &mut Context<Self>) {
+        let prompt = if add_layer {
+            "Add vector layer"
+        } else {
+            "Open vector data"
+        };
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open vector data".into()),
+            prompt: Some(prompt.into()),
         });
         cx.spawn(async move |this, cx| match paths.await {
             Ok(Ok(Some(paths))) => {
                 if let Some(path) = paths.into_iter().next() {
-                    this.update(cx, |this, cx| this.open_async(path, cx)).ok();
+                    this.update(cx, |this, cx| {
+                        if add_layer {
+                            this.add_layer_async(path, cx);
+                        } else {
+                            this.open_async(path, cx);
+                        }
+                    })
+                    .ok();
                 }
             }
             Ok(Ok(None)) => {}
@@ -882,6 +971,7 @@ impl Render for RshperApp {
                 cx.listener(|this, _, _, cx| {
                     if this.open_menu.take().is_some() {
                         this.recent_open = false;
+                        this.add_recent_open = false;
                         cx.notify();
                     }
                 }),
@@ -977,6 +1067,7 @@ impl RshperApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_menu = (this.open_menu != Some(menu)).then_some(menu);
                 this.recent_open = false;
+                this.add_recent_open = false;
                 cx.notify();
             }))
             .into_any()
@@ -1021,58 +1112,30 @@ impl RshperApp {
                     "file-recent",
                     cx.listener(|this, _, _, cx| {
                         this.recent_open = !this.recent_open;
+                        this.add_recent_open = false;
                         cx.notify();
                     }),
                 ))
-                .children(if self.recent_open {
-                    let mut items = self
-                        .recent_files
-                        .clone()
-                        .into_iter()
-                        .map(|path| {
-                            let label = path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_string();
-                            div()
-                                .id(SharedString::from(format!("recent-{}", path.display())))
-                                .debug_selector(|| format!("recent-{}", path.display()))
-                                .px_2()
-                                .py_0()
-                                .pl_6()
-                                .text_xs()
-                                .hover(|style| style.bg(HOVER))
-                                .child(label)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(MUTED)
-                                        .child(path.display().to_string()),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_menu = None;
-                                    this.recent_open = false;
-                                    this.open_async(path.clone(), cx);
-                                }))
-                                .into_any()
-                        })
-                        .collect::<Vec<_>>();
-                    if items.is_empty() {
-                        items.push(
-                            div()
-                                .px_2()
-                                .pl_6()
-                                .text_xs()
-                                .text_color(MUTED)
-                                .child("No recent files")
-                                .into_any(),
-                        );
-                    }
-                    items
-                } else {
-                    Vec::new()
-                })
+                .children(self.recent_file_items(false, cx))
+                .child(menu_separator())
+                .child(menu_item(
+                    "Add",
+                    "file-add",
+                    cx.listener(|this, _, _, cx| {
+                        this.open_menu = None;
+                        this.prompt_add_layer(cx);
+                    }),
+                ))
+                .child(menu_item(
+                    "Add Recent",
+                    "file-add-recent",
+                    cx.listener(|this, _, _, cx| {
+                        this.add_recent_open = !this.add_recent_open;
+                        this.recent_open = false;
+                        cx.notify();
+                    }),
+                ))
+                .children(self.recent_file_items(true, cx))
                 .child(menu_separator())
                 .child(menu_item(
                     "Quit",
@@ -1124,6 +1187,69 @@ impl RshperApp {
             )),
         }
         .into_any()
+    }
+
+    fn recent_file_items(&self, add: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let expanded = if add {
+            self.add_recent_open
+        } else {
+            self.recent_open
+        };
+        if !expanded {
+            return Vec::new();
+        }
+        let prefix = if add { "add-recent" } else { "recent" };
+        let mut items = self
+            .recent_files
+            .clone()
+            .into_iter()
+            .map(|path| {
+                let label = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let selector = format!("{prefix}-{}", path.display());
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(|| selector)
+                    .px_2()
+                    .py_0()
+                    .pl_6()
+                    .text_xs()
+                    .hover(|style| style.bg(HOVER))
+                    .child(label)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(MUTED)
+                            .child(path.display().to_string()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_menu = None;
+                        this.recent_open = false;
+                        this.add_recent_open = false;
+                        if add {
+                            this.add_layer_async(path.clone(), cx);
+                        } else {
+                            this.open_async(path.clone(), cx);
+                        }
+                    }))
+                    .into_any()
+            })
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            items.push(
+                div()
+                    .px_2()
+                    .pl_6()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("No recent files")
+                    .into_any(),
+            );
+        }
+        items
     }
 }
 
@@ -1676,7 +1802,18 @@ mod tests {
         let file_menu = cx.debug_bounds("menu-File").expect("File menu");
         cx.simulate_click(file_menu.center(), Default::default());
         assert!(cx.debug_bounds("file-open").is_some());
+        assert!(cx.debug_bounds("file-add").is_some());
+        assert!(cx.debug_bounds("file-add-recent").is_some());
         assert!(cx.debug_bounds("file-quit").is_some());
+        let open = cx.debug_bounds("file-open").unwrap();
+        let open_recent = cx.debug_bounds("file-recent").unwrap();
+        let add = cx.debug_bounds("file-add").unwrap();
+        let add_recent = cx.debug_bounds("file-add-recent").unwrap();
+        let quit = cx.debug_bounds("file-quit").unwrap();
+        assert!(open.origin.y < open_recent.origin.y);
+        assert!(open_recent.origin.y < add.origin.y);
+        assert!(add.origin.y < add_recent.origin.y);
+        assert!(add_recent.origin.y < quit.origin.y);
         let recent_selector: &'static str =
             Box::leak(format!("recent-{}", attributes.display()).into_boxed_str());
         assert!(cx.debug_bounds(recent_selector).is_none());
@@ -1696,6 +1833,10 @@ mod tests {
         );
         assert!(cx.read(|cx| view.read(cx).open_menu.is_none()));
         assert!(cx.read(|cx| view.read(cx).error.is_none()));
+        assert_eq!(
+            cx.read(|cx| view.read(cx).map.read(cx).tree().layers().count()),
+            1
+        );
     }
 
     #[gpui::test]
@@ -1734,6 +1875,76 @@ mod tests {
         save_recent_files(&path, &files);
         assert_eq!(load_recent_files(&path), files);
         fs::remove_file(path).unwrap();
+    }
+
+    #[gpui::test]
+    fn add_layer_appends_all_layers_and_keeps_existing_layers(cx: &mut TestAppContext) {
+        let demo =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");
+        let multi =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/multi.gpkg");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut app = RshperApp::with_recent_files_path(cx, None);
+            app.open_and_report(&demo, cx);
+            app
+        });
+
+        view.update(cx, |app, cx| app.add_layer_async(multi.clone(), cx));
+        assert!(cx.read(|cx| view.read(cx).loading));
+        cx.run_until_parked();
+
+        assert!(cx.read(|cx| view.read(cx).error.is_none()));
+        assert_eq!(
+            cx.read(|cx| view.read(cx).map.read(cx).tree().layers().count()),
+            3
+        );
+        assert_eq!(
+            cx.read(|cx| view.read(cx).map.read(cx).tree().visible_layers().len()),
+            2
+        );
+        assert_eq!(cx.read(|cx| view.read(cx).selected_layer), Some(LayerId(2)));
+        assert_eq!(cx.read(|cx| view.read(cx).current_file.clone()), Some(demo));
+        assert_eq!(cx.read(|cx| view.read(cx).recent_files[0].clone()), multi);
+        assert!(cx.read(|cx| view.read(cx).layers_panel_open));
+    }
+
+    #[gpui::test]
+    fn add_recent_appends_instead_of_replacing(cx: &mut TestAppContext) {
+        let demo =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rshp/examples/data/demo.geojson");
+        let attributes = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../rshp/examples/data/attributes.geojson");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut app = RshperApp::with_recent_files_path(cx, None);
+            app.open_and_report(&demo, cx);
+            app.open_and_report(&attributes, cx);
+            app
+        });
+
+        let file_menu = cx.debug_bounds("menu-File").expect("File menu");
+        cx.simulate_click(file_menu.center(), Default::default());
+        let add_recent = cx.debug_bounds("file-add-recent").expect("Add Recent");
+        cx.simulate_click(add_recent.center(), Default::default());
+        let selector: &'static str =
+            Box::leak(format!("add-recent-{}", demo.display()).into_boxed_str());
+        let recent = cx.debug_bounds(selector).expect("recent file to add");
+        cx.simulate_click(recent.center(), Default::default());
+        cx.run_until_parked();
+
+        assert!(cx.read(|cx| view.read(cx).error.is_none()));
+        assert_eq!(
+            cx.read(|cx| view.read(cx).map.read(cx).tree().layers().count()),
+            2
+        );
+        assert_eq!(
+            cx.read(|cx| view.read(cx).map.read(cx).tree().visible_layers().len()),
+            2
+        );
+        assert_eq!(
+            cx.read(|cx| view.read(cx).current_file.clone()),
+            Some(attributes)
+        );
+        assert_eq!(cx.read(|cx| view.read(cx).recent_files[0].clone()), demo);
     }
 
     #[gpui::test]

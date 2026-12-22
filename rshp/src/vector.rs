@@ -1,9 +1,12 @@
 use std::path::{Path, PathBuf};
 
-use gdal::{Dataset, spatial_ref::SpatialRef, vector::LayerAccess};
+use gdal::{
+    Dataset,
+    spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef},
+    vector::LayerAccess,
+};
 use geo_types::{Coord, Geometry, LineString, Point};
 use geos::Geom;
-use proj::Proj;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -194,9 +197,11 @@ impl VectorLayer {
         if from_crs == to_crs {
             return Ok(());
         }
-        let transformer = Proj::new_known_crs(from_crs, to_crs, None)?;
+        let transformer = coordinate_transformer(from_crs, to_crs)?;
         for feature in &mut self.features {
-            transform_geometry(&mut feature.geometry, &transformer)?;
+            if let Some(transformer) = &transformer {
+                transform_geometry(&mut feature.geometry, transformer)?;
+            }
             feature.bounds =
                 MapBounds::from_geometry(&feature.geometry).ok_or(MapError::EmptyDataset)?;
         }
@@ -270,15 +275,7 @@ impl VectorDataset {
             let mut source_layer = dataset.layer(layer_index)?;
             let name = source_layer.name();
             let source_crs = layer_crs(&source_layer, options.source_crs.as_deref())?;
-            let transformer = if source_crs.definition == options.target_crs {
-                None
-            } else {
-                Some(Proj::new_known_crs(
-                    &source_crs.definition,
-                    &options.target_crs,
-                    None,
-                )?)
-            };
+            let transformer = coordinate_transformer(&source_crs.definition, &options.target_crs)?;
             let mut features = Vec::new();
 
             for feature in source_layer.features() {
@@ -366,6 +363,9 @@ fn geometry_from_gdal(
 }
 
 pub fn crs_display_label(definition: &str) -> String {
+    if is_engineering_crs(definition) {
+        return "Custom CRS".into();
+    }
     if definition.len() <= 40 && !definition.contains('[') {
         return definition.into();
     }
@@ -380,14 +380,9 @@ pub fn crs_display_label(definition: &str) -> String {
 
 fn layer_crs(layer: &impl LayerAccess, fallback_crs: Option<&str>) -> Result<CrsInfo, MapError> {
     if let Some(spatial_ref) = layer.spatial_ref() {
-        let label = match (spatial_ref.auth_name(), spatial_ref.auth_code()) {
-            (Some(authority), Ok(code)) => format!("{authority}:{code}"),
-            _ => spatial_ref.name().unwrap_or_else(|| "Custom CRS".into()),
-        };
-        Ok(CrsInfo {
-            definition: spatial_ref.to_wkt()?,
-            label,
-        })
+        let definition = spatial_ref.to_wkt()?;
+        let label = crs_display_label(&definition);
+        Ok(CrsInfo { definition, label })
     } else {
         let definition = fallback_crs
             .map(str::to_owned)
@@ -401,18 +396,41 @@ fn layer_crs(layer: &impl LayerAccess, fallback_crs: Option<&str>) -> Result<Crs
     }
 }
 
-fn transform_point(point: &mut Point<f64>, transformer: &Proj) -> Result<(), MapError> {
-    let (x, y) = transformer.convert((point.x(), point.y()))?;
-    if !x.is_finite() || !y.is_finite() {
+fn coordinate_transformer(
+    from_crs: &str,
+    to_crs: &str,
+) -> Result<Option<CoordTransform>, MapError> {
+    if from_crs == to_crs || is_engineering_crs(from_crs) || is_engineering_crs(to_crs) {
+        return Ok(None);
+    }
+    let mut source = SpatialRef::from_definition(from_crs)?;
+    let mut target = SpatialRef::from_definition(to_crs)?;
+    source.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+    target.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+    Ok(Some(CoordTransform::new(&source, &target)?))
+}
+
+fn is_engineering_crs(definition: &str) -> bool {
+    let definition = definition.trim_start();
+    definition.starts_with("ENGCRS[")
+        || definition.starts_with("LOCAL_CS[")
+        || definition.contains("\"EngineeringCRS\"")
+}
+
+fn transform_point(point: &mut Point<f64>, transformer: &CoordTransform) -> Result<(), MapError> {
+    let mut x = [point.x()];
+    let mut y = [point.y()];
+    transformer.transform_coords(&mut x, &mut y, &mut [])?;
+    if !x[0].is_finite() || !y[0].is_finite() {
         return Err(MapError::NonFiniteCoordinate);
     }
-    point.0 = Coord { x, y };
+    point.0 = Coord { x: x[0], y: y[0] };
     Ok(())
 }
 
 fn transform_line_string(
     line_string: &mut LineString<f64>,
-    transformer: &Proj,
+    transformer: &CoordTransform,
 ) -> Result<(), MapError> {
     for coordinate in &mut line_string.0 {
         let mut point = Point(*coordinate);
@@ -424,7 +442,7 @@ fn transform_line_string(
 
 fn transform_polygon(
     polygon: &mut geo_types::Polygon<f64>,
-    transformer: &Proj,
+    transformer: &CoordTransform,
 ) -> Result<(), MapError> {
     polygon.try_exterior_mut(|ring| transform_line_string(ring, transformer))?;
     polygon.try_interiors_mut(|rings| {
@@ -436,7 +454,10 @@ fn transform_polygon(
     Ok(())
 }
 
-fn transform_geometry(geometry: &mut Geometry<f64>, transformer: &Proj) -> Result<(), MapError> {
+fn transform_geometry(
+    geometry: &mut Geometry<f64>,
+    transformer: &CoordTransform,
+) -> Result<(), MapError> {
     match geometry {
         Geometry::Point(point) => transform_point(point, transformer),
         Geometry::Line(line) => {

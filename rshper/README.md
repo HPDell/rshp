@@ -8,9 +8,10 @@
 
 ## 功能
 
-- 通过系统文件选择器或命令行打开 Shapefile、GeoJSON、GeoPackage 等文件。
+- 通过系统文件选择器或命令行打开 Shapefile、GeoJSON、GeoPackage 等文件；`Open` 会清除原有数据，只显示新文件。
 - 菜单栏采用 `File`、`View`、`Help` 下拉结构，集中提供文件、面板、坐标系和关于操作。
-- `File > Open Recent` 记录最近成功打开的 8 个文件，可直接再次打开；记录保存在 `$XDG_CONFIG_HOME/rshper/recent-files`，未设置该变量时保存在 `~/.config/rshper/recent-files`。
+- `File > Open Recent` 和 `File > Add Recent` 共用最近成功打开的 8 个文件，分别用于替换当前数据和追加图层；记录保存在 `$XDG_CONFIG_HOME/rshper/recent-files`，未设置该变量时保存在 `~/.config/rshper/recent-files`。
+- `File > Add` 和 `File > Add Recent` 将新数据追加到当前图层树，保留已有图层；多图层数据全部追加并只显示其中第一个图层，新数据自动使用当前地图 CRS。当前为无地理基准的工程 CRS 时，保留新数据的原始笛卡尔坐标。
 - 支持系统或应用自绘标题栏，提供最小化、最大化、关闭、拖动和窗口大小调整；Wayland 使用自绘装饰，X11 使用系统装饰。
 - GeoPackage 多图层全部加载，默认只显示第一个图层，不创建业务图层组。
 - 图层树显示图层组层级，复选框指示实际可见状态，图层组支持展开和折叠。
@@ -65,7 +66,7 @@ cargo run -p rshper
 cargo run -p rshper -- rshp/examples/data/demo.geojson
 ```
 
-使用 `File > Open` 选择文件，或使用 `File > Open Recent` 展开最近文件列表；`File > Quit` 退出应用。`View` 菜单控制图层树、属性表和符号面板，并打开 CRS 选择器。`Help > About` 显示版本、技术栈和仓库地址，About 弹窗可按 `Esc` 关闭。
+`File` 菜单将 `Open`、`Open Recent` 放在第一组，将 `Add`、`Add Recent` 放在第二组。前一组替换当前数据，后一组追加图层；`File > Quit` 退出应用。`View` 菜单控制图层树、属性表和符号面板，并打开 CRS 选择器。`Help > About` 显示版本、技术栈和仓库地址，About 弹窗可按 `Esc` 关闭。
 
 点击 `View > CRS` 或底部状态栏右侧的 CRS 标签，打开居中浮动的命令面板式坐标系选择器。输入编码、名称、地区或投影方法进行搜索，使用 `Previous` 和 `Next` 翻页，按 `Esc` 关闭。
 
