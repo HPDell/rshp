@@ -1,6 +1,9 @@
 use std::{path::PathBuf, process::Command};
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_FAMILY").as_deref() != Ok("unix") {
+        return;
+    }
     println!("cargo:rerun-if-env-changed=CONDA_PREFIX");
     let prefix = std::env::var_os("CONDA_PREFIX")
         .map(PathBuf::from)

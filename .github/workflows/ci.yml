@@ -2,7 +2,13 @@ name: CI
 
 on:
   push:
+    branches: [master]
   pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+  pull-requests: read
 
 jobs:
   changes:
@@ -16,6 +22,7 @@ jobs:
       - id: filter
         uses: dorny/paths-filter@v3
         with:
+          base: master
           filters: |
             rshp:
               - 'rshp/**'
@@ -31,43 +38,81 @@ jobs:
               - 'Cargo.lock'
               - '**/Cargo.toml'
 
-  test-rshp:
-    needs: changes
-    if: needs.changes.outputs.rshp == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install native dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgdal-dev libgeos-dev libproj-dev proj-data libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libxcb1-dev
-      - run: cargo test -p rshp
-
-  test-rshper:
-    needs: changes
-    if: needs.changes.outputs.rshper == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install native dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgdal-dev libgeos-dev libproj-dev proj-data libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libxcb1-dev
-      - run: cargo test -p rshper
-
   workspace:
-    needs: [test-rshp, test-rshper]
-    if: always()
-    runs-on: ubuntu-latest
+    name: Workspace (${{ matrix.os }})
+    needs: changes
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash -el {0}
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v4
-      - name: Install native dependencies
+      - name: Install Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy rustfmt
+      - name: Install Linux GUI development libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgdal-dev libgeos-dev libproj-dev proj-data libclang-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libxcb1-dev
-      - run: cargo fmt --all -- --check
-      - run: cargo test --workspace
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+          sudo apt-get install -y pkg-config clang libclang-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype6-dev libxcb1-dev libx11-xcb-dev
+      - uses: conda-incubator/setup-miniconda@v4
+        with:
+          miniforge-version: latest
+          activate-environment: rshp-ci
+          channel-priority: strict
+      - name: Install GDAL, GEOS and PROJ
+        run: |
+          # gdal 0.19 supports the GDAL 3.12 raster API.
+          conda install --yes --override-channels -c conda-forge 'libgdal-core>=3.12,<3.13' geos 'proj>=9.9,<10' pkg-config
+          prefix="$CONDA_PREFIX"
+          case "$RUNNER_OS" in
+            Windows)
+              prefix="$(cygpath -m "$CONDA_PREFIX")/Library"
+              # Rust's pkg-config expects -L/-l and the MSVC import library names.
+              sed -i 's|^Libs:.*|Libs: -L${libdir} -lgdal|' "$prefix/lib/pkgconfig/gdal.pc"
+              sed -i 's|^Libs:.*|Libs: -L${libdir} -lproj|' "$prefix/lib/pkgconfig/proj.pc"
+              printf 'LIBCLANG_PATH=%s/LLVM/bin\n' "$(cygpath -m "${ProgramFiles:-C:/Program Files}")" >> "$GITHUB_ENV"
+              ;;
+            macOS)
+              clang="$(xcrun --find clang)"
+              printf 'LIBCLANG_PATH=%s/../lib\n' "$(dirname "$clang")" >> "$GITHUB_ENV"
+              ;;
+            Linux)
+              printf 'PKG_CONFIG=/usr/bin/pkg-config\n' >> "$GITHUB_ENV"
+              ;;
+          esac
+          {
+            printf 'PKG_CONFIG_PATH=%s\n' "$prefix/lib/pkgconfig"
+            printf 'PROJ_DATA=%s\n' "$prefix/share/proj"
+            printf 'GDAL_DATA=%s\n' "$prefix/share/gdal"
+          } >> "$GITHUB_ENV"
+      - name: Check native dependencies
+        run: "${PKG_CONFIG:-pkg-config} --modversion gdal geos proj"
+      - name: Test changed rshp package
+        if: runner.os == 'Linux' && needs.changes.outputs.rshp == 'true'
+        run: cargo test --locked -p rshp
+      - name: Test changed rshper package
+        if: runner.os == 'Linux' && needs.changes.outputs.rshper == 'true'
+        run: cargo test --locked -p rshper
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: Build workspace
+        run: cargo build --locked --workspace
+      - name: Test workspace
+        run: cargo test --locked --workspace
+      - name: Run Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   graphical-e2e:
     needs: [changes, workspace]
@@ -76,11 +121,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run application interaction tests
-        run: cargo test -p rshper layer_and_crs_controls
+        run: cargo test --locked -p rshper layer_and_crs_controls
+      - name: Build rshper for graphical smoke test
+        run: cargo build --locked -p rshper
       - name: Open a real vector file in rshper
         run: |
           set +e
-          timeout 15s cargo run -p rshper -- rshp/examples/data/demo.geojson
+          timeout 15s cargo run --locked -p rshper -- rshp/examples/data/demo.geojson
           status=$?
           set -e
           if [ "$status" -ne 0 ] && [ "$status" -ne 124 ]; then

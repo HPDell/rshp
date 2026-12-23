@@ -206,4 +206,4 @@ rshper-v0.2.0
 
 ### CI
 
-`.github/workflows/ci.yml` 先按变更路径运行对应包测试，再执行完整 Workspace 检查。涉及 Workspace 清单或锁文件变化时，还会在带图形环境的 Linux self-hosted runner 上启动 `rshper` 并打开真实矢量文件。
+`.github/workflows/ci.yml` 由推送到 `master` 或以 `master` 为目标的拉取请求触发。Linux、Windows 和 macOS 都构建并测试完整 Workspace。Linux 还按变更路径运行对应包测试。涉及 Workspace 清单或锁文件变化的拉取请求会在带图形环境的 Linux self-hosted runner 上启动 `rshper` 并打开真实矢量文件。
