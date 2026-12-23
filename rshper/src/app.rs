@@ -1,12 +1,15 @@
 use std::{
-    collections::HashSet,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     fs,
     hash::{BuildHasher, RandomState},
+    ops::Range,
     path::{Path, PathBuf},
 };
 
 use gpui_kit::{
     AnyElement, Context, Entity, PathPromptOptions, Render, SharedString, Window,
+    base::IndexPath,
     component::{
         ActiveTheme, Disableable, Icon, IconName, Sizable, TitleBar, WindowExt,
         button::{Button, ButtonVariants, Toggle},
@@ -15,6 +18,8 @@ use gpui_kit::{
         label::Label,
         list::ListItem,
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
+        pagination::Pagination,
+        select::{Select, SelectEvent, SelectState},
         status_bar::StatusBar,
         table::{Column, DataTable, TableDelegate, TableState},
         toolbar::{Toolbar, ToolbarGroup},
@@ -36,34 +41,58 @@ use crate::{
     theme::panel_header,
 };
 
-const ATTRIBUTE_PAGE_SIZE: usize = 10;
+const ATTRIBUTE_PAGE_SIZES: [usize; 4] = [10, 20, 50, 100];
 const CRS_RESULT_LIMIT: usize = 100;
 const MAX_RECENT_FILES: usize = 8;
 
 struct AttributeTable {
-    fields: Vec<String>,
-    features: Vec<Feature>,
+    map: Entity<MapView>,
+    layer: Option<LayerId>,
+    rows: Range<usize>,
     columns: Vec<Column>,
+    cell_labels: RefCell<HashMap<(usize, usize), Option<SharedString>>>,
 }
 
 impl AttributeTable {
-    fn new(fields: Vec<String>, features: Vec<Feature>) -> Self {
+    fn new(
+        map: Entity<MapView>,
+        layer: Option<LayerId>,
+        rows: Range<usize>,
+        cx: &gpui_kit::App,
+    ) -> Self {
+        let first = layer
+            .and_then(|id| map.read(cx).layer(id))
+            .and_then(|layer| layer.features.first());
         let columns = std::iter::once(Column::new("fid", "FID").width(96.))
-            .chain(
-                fields
-                    .iter()
-                    .map(|field| Column::new(field.clone(), field.clone()).width(192.)),
-            )
+            .chain(first.into_iter().flat_map(|feature| {
+                feature.attributes.iter().map(|attribute| {
+                    Column::new(attribute.name.clone(), attribute.name.clone()).width(192.)
+                })
+            }))
             .collect();
         Self {
-            fields,
-            features,
+            map,
+            layer,
+            rows,
             columns,
+            cell_labels: Default::default(),
         }
     }
 
-    fn set_data(&mut self, fields: Vec<String>, features: Vec<Feature>) {
-        *self = Self::new(fields, features);
+    fn set_rows(&mut self, rows: Range<usize>) {
+        self.rows = rows;
+        self.cell_labels.get_mut().clear();
+    }
+
+    fn feature<'a>(&self, row: usize, cx: &'a gpui_kit::App) -> Option<&'a Feature> {
+        if row >= self.rows.len() {
+            return None;
+        }
+        self.map
+            .read(cx)
+            .layer(self.layer?)?
+            .features
+            .get(self.rows.start + row)
     }
 }
 
@@ -73,7 +102,7 @@ impl TableDelegate for AttributeTable {
     }
 
     fn rows_count(&self, _: &gpui_kit::App) -> usize {
-        self.features.len()
+        self.rows.len()
     }
 
     fn column(&self, col_ix: usize, _: &gpui_kit::App) -> Column {
@@ -85,38 +114,42 @@ impl TableDelegate for AttributeTable {
         row_ix: usize,
         col_ix: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let feature = &self.features[row_ix];
-        let (field, text) = if col_ix == 0 {
-            (
-                "fid".into(),
-                feature.id.unwrap_or(row_ix as u64).to_string(),
-            )
-        } else {
-            let field = self.fields[col_ix - 1].clone();
-            let text = feature
-                .attributes
-                .get(col_ix - 1)
-                .map(|attribute| attribute.value.to_string())
-                .unwrap_or_default();
-            (field, text)
-        };
-        let row_id = feature.id.unwrap_or(row_ix as u64);
         div()
-            .debug_selector(|| format!("attribute-cell-{row_id}-{field}"))
-            .child(text)
+            .debug_selector(|| {
+                let row_id = self
+                    .feature(row_ix, cx)
+                    .and_then(|feature| feature.id)
+                    .unwrap_or((self.rows.start + row_ix) as u64);
+                format!("attribute-cell-{row_id}-{}", self.columns[col_ix].key)
+            })
+            .child(self.cell_label(row_ix, col_ix, cx).unwrap_or_default())
     }
 
-    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &gpui_kit::App) -> Option<SharedString> {
-        let feature = self.features.get(row_ix)?;
-        if col_ix == 0 {
-            return Some(feature.id.unwrap_or(row_ix as u64).to_string().into());
-        }
-        feature
-            .attributes
-            .get(col_ix - 1)
-            .map(|attribute| attribute.value.to_string().into())
+    fn cell_label(&self, row_ix: usize, col_ix: usize, cx: &gpui_kit::App) -> Option<SharedString> {
+        // DataTable virtualizes both axes. Format only the cells it asks for,
+        // sharing the resulting text with accessibility and subsequent paints.
+        self.cell_labels
+            .borrow_mut()
+            .entry((row_ix, col_ix))
+            .or_insert_with(|| {
+                let feature = self.feature(row_ix, cx)?;
+                if col_ix == 0 {
+                    return Some(
+                        feature
+                            .id
+                            .unwrap_or((self.rows.start + row_ix) as u64)
+                            .to_string()
+                            .into(),
+                    );
+                }
+                feature
+                    .attributes
+                    .get(col_ix - 1)
+                    .map(|attribute| attribute.value.to_string().into())
+            })
+            .clone()
     }
 }
 
@@ -142,8 +175,8 @@ pub struct RshperApp {
     attributes_open: bool,
     attribute_page: usize,
     attribute_table: Option<Entity<TableState<AttributeTable>>>,
-    attribute_table_layer: Option<LayerId>,
-    attribute_table_page: usize,
+    attribute_page_size: usize,
+    attribute_page_size_select: Option<Entity<SelectState<Vec<String>>>>,
     layers_panel_open: bool,
     collapsed_groups: HashSet<GroupId>,
     pub(crate) symbology_editor: SymbologyEditor,
@@ -185,8 +218,8 @@ impl RshperApp {
             attributes_open: false,
             attribute_page: 0,
             attribute_table: None,
-            attribute_table_layer: None,
-            attribute_table_page: 0,
+            attribute_page_size: ATTRIBUTE_PAGE_SIZES[0],
+            attribute_page_size_select: None,
             layers_panel_open: false,
             collapsed_groups: HashSet::new(),
             symbology_editor: SymbologyEditor::default(),
@@ -764,56 +797,57 @@ impl RshperApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let selected = self.selected_layer.and_then(|id| {
-            let layer = self.map.read(cx).tree().layer(id)?;
-            let fields = layer
-                .features
-                .first()
-                .map(|feature| {
-                    feature
-                        .attributes
-                        .iter()
-                        .map(|attribute| attribute.name.clone())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            Some((layer.name.clone(), fields, layer.features.len()))
-        });
-        let (layer_name, fields, total) =
-            selected.unwrap_or_else(|| ("No layer selected".into(), Vec::new(), 0));
-        let page_count = total.div_ceil(ATTRIBUTE_PAGE_SIZE).max(1);
+        let layer = self
+            .selected_layer
+            .and_then(|id| self.map.read(cx).layer(id));
+        let (layer_name, total) = layer
+            .map(|layer| (layer.name.clone(), layer.features.len()))
+            .unwrap_or_else(|| ("No layer selected".into(), 0));
+        let page_size = self.attribute_page_size;
+        let page_count = total.div_ceil(page_size).max(1);
         self.attribute_page = self.attribute_page.min(page_count - 1);
         let page = self.attribute_page;
-        let rebuild =
-            self.attribute_table.is_none() || self.attribute_table_layer != self.selected_layer;
-        if rebuild || self.attribute_table_page != page {
-            let features = self
-                .selected_layer
-                .and_then(|id| self.map.read(cx).layer(id))
-                .map(|layer| {
-                    layer
-                        .features
-                        .iter()
-                        .skip(page * ATTRIBUTE_PAGE_SIZE)
-                        .take(ATTRIBUTE_PAGE_SIZE)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            if rebuild {
-                self.attribute_table_layer = self.selected_layer;
-                self.attribute_table =
-                    Some(cx.new(|cx| {
-                        TableState::new(AttributeTable::new(fields, features), window, cx)
-                    }));
-            } else if let Some(table) = &self.attribute_table {
-                table.update(cx, |table, cx| {
-                    table.delegate_mut().set_data(fields, features);
-                    table.scroll_to_row(0, cx);
-                });
+        let first = page * page_size;
+        let rows = first..first.saturating_add(page_size).min(total);
+        match &self.attribute_table {
+            Some(table) if table.read(cx).delegate().layer == self.selected_layer => {
+                if table.read(cx).delegate().rows != rows {
+                    table.update(cx, |table, cx| {
+                        table.delegate_mut().set_rows(rows);
+                        table.clear_selection(cx);
+                        table.scroll_to_row(0, cx);
+                    });
+                }
             }
-            self.attribute_table_page = page;
+            _ => {
+                let delegate = AttributeTable::new(self.map.clone(), self.selected_layer, rows, cx);
+                self.attribute_table = Some(cx.new(|cx| TableState::new(delegate, window, cx)));
+            }
         }
+        let page_size_select = self.attribute_page_size_select.get_or_insert_with(|| {
+            let state = cx.new(|cx| {
+                SelectState::new(
+                    ATTRIBUTE_PAGE_SIZES.map(|size| size.to_string()).to_vec(),
+                    Some(IndexPath::default().row(0)),
+                    window,
+                    cx,
+                )
+            });
+            cx.subscribe_in(&state, window, |this, _, event, _, cx| {
+                if let SelectEvent::Confirm(Some(size)) = event
+                    && let Ok(size) = size.parse::<usize>()
+                    && ATTRIBUTE_PAGE_SIZES.contains(&size)
+                    && size != this.attribute_page_size
+                {
+                    let first = this.attribute_page * this.attribute_page_size;
+                    this.attribute_page_size = size;
+                    this.attribute_page = first / size;
+                    cx.notify();
+                }
+            })
+            .detach();
+            state
+        });
         let theme = cx.theme();
 
         div()
@@ -854,38 +888,46 @@ impl RshperApp {
             )
             .child(
                 div()
-                    .h_8()
+                    .h_10()
                     .border_t_1()
                     .border_color(theme.border)
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px_2()
+                    .px_3()
                     .child(
-                        Button::new("attributes-previous")
-                            .ghost()
-                            .xsmall()
-                            .label("Previous")
-                            .disabled(page == 0)
-                            .debug_selector(|| "attributes-previous".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.attribute_page = this.attribute_page.saturating_sub(1);
-                                cx.notify();
-                            })),
+                        div()
+                            .debug_selector(|| "attributes-pagination".into())
+                            .child(
+                                Pagination::new("attributes-pagination")
+                                    .small()
+                                    .py_0()
+                                    .px_0()
+                                    .total_pages(page_count)
+                                    .current_page(page + 1)
+                                    .on_click(cx.listener(|this, page, _, cx| {
+                                        this.attribute_page = page - 1;
+                                        cx.notify();
+                                    })),
+                            ),
                     )
-                    .child(format!("Page {} / {}", page + 1, page_count))
                     .child(
-                        Button::new("attributes-next")
-                            .ghost()
-                            .xsmall()
-                            .label("Next")
-                            .disabled(page + 1 == page_count)
-                            .debug_selector(|| "attributes-next".into())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.attribute_page = (this.attribute_page + 1).min(page_count - 1);
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Label::new("Rows per page").text_sm())
+                            .child(
+                                div()
+                                    .debug_selector(|| "attributes-page-size".into())
+                                    .child(
+                                        Select::new(page_size_select)
+                                            .small()
+                                            .w(px(76.0))
+                                            .accessibility_label("Rows per page"),
+                                    ),
+                            ),
                     ),
             )
     }
@@ -1551,15 +1593,26 @@ mod tests {
         assert!(cx.debug_bounds("attribute-cell-0-name").is_some());
         assert!(cx.debug_bounds("attribute-cell-0-note").is_some());
 
-        let next = cx.debug_bounds("attributes-next").expect("next attributes");
-        cx.simulate_click(next.center(), Default::default());
+        let pagination = cx
+            .debug_bounds("attributes-pagination")
+            .expect("pagination");
+        cx.simulate_click(
+            gpui_kit::point(
+                pagination.bottom_right().x - px(24.0),
+                pagination.center().y,
+            ),
+            Default::default(),
+        );
         assert_eq!(cx.read(|cx| view.read(cx).attribute_page), 1);
         assert!(cx.debug_bounds("attribute-cell-11-name").is_some());
 
-        let previous = cx
-            .debug_bounds("attributes-previous")
-            .expect("previous attributes");
-        cx.simulate_click(previous.center(), Default::default());
+        let pagination = cx
+            .debug_bounds("attributes-pagination")
+            .expect("pagination");
+        cx.simulate_click(
+            gpui_kit::point(pagination.origin.x + px(24.0), pagination.center().y),
+            Default::default(),
+        );
         assert_eq!(cx.read(|cx| view.read(cx).attribute_page), 0);
 
         let close = cx
@@ -1579,6 +1632,64 @@ mod tests {
         cx.simulate_click(layer.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).attributes_open));
         assert_eq!(cx.read(|cx| view.read(cx).selected_layer).unwrap().0, 1);
+    }
+
+    #[gpui_kit::test]
+    fn large_attribute_pages_load_only_visible_cell_text(cx: &mut TestAppContext) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../rshp/examples/data/attributes.geojson");
+        let (mut dataset, crs) = load_dataset(&path, None).unwrap();
+        let layer = &mut dataset.layers[0];
+        let first = layer.features[0].clone();
+        layer.features.resize(212, first);
+        for feature in &mut layer.features {
+            feature.id = None;
+        }
+        dataset.feature_count = 212;
+
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut view = RshperApp::with_recent_files_path(cx, None);
+            view.apply_dataset(&path, dataset, crs, cx);
+            view.attributes_open = true;
+            view
+        });
+
+        let select = cx.debug_bounds("attributes-page-size").expect("page size");
+        let page_size_select = cx.read(|cx| {
+            view.read(cx)
+                .attribute_page_size_select
+                .as_ref()
+                .unwrap()
+                .clone()
+        });
+        let table = cx.read(|cx| view.read(cx).attribute_table.as_ref().unwrap().clone());
+
+        for size in [20, 50, 100] {
+            cx.simulate_click(select.center(), Default::default());
+            cx.simulate_keystrokes("down enter");
+            assert_eq!(cx.read(|cx| view.read(cx).attribute_page_size), size);
+            assert_eq!(
+                cx.read(|cx| page_size_select.read(cx).selected_value().cloned()),
+                Some(size.to_string())
+            );
+            cx.read(|cx| {
+                let delegate = table.read(cx).delegate();
+                assert_eq!(delegate.rows, 0..size);
+                let labels = delegate.cell_labels.borrow().len();
+                assert!(labels > 0 && labels < size * delegate.columns_count(cx));
+            });
+        }
+
+        view.update(cx, |view, cx| {
+            view.attribute_page = 2;
+            cx.notify();
+        });
+        assert!(cx.debug_bounds("attribute-cell-200-name").is_some());
+        cx.read(|cx| {
+            let delegate = table.read(cx).delegate();
+            assert_eq!(delegate.rows, 200..212);
+            assert_eq!(delegate.cell_label(0, 0, cx).as_deref(), Some("200"));
+        });
     }
 
     #[gpui_kit::test]
