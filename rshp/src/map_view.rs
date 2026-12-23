@@ -8,7 +8,7 @@ use gpui_kit::{
 use crate::{
     GroupId, GroupUpdate, LayerGroup, LayerId, LayerNode, LayerTree, LayerTreeError, LayerTreeNode,
     LoadOptions, MapError, VectorDataset, VectorLayer, Viewport,
-    renderer::{ImageCache, SimplificationCache, paint_layer},
+    renderer::{ImageCache, RenderCache, paint_layer},
     symbology::{Color, LayerSymbology},
 };
 
@@ -50,9 +50,10 @@ pub struct MapView {
     fit_pending: Rc<Cell<bool>>,
     dragging_from: Option<Point<Pixels>>,
     style: MapStyle,
+    controls_visible: bool,
     symbology: BTreeMap<LayerId, LayerSymbology>,
     images: ImageCache,
-    simplifications: SimplificationCache,
+    render_cache: RenderCache,
 }
 
 impl MapView {
@@ -76,9 +77,10 @@ impl MapView {
             fit_pending: Rc::new(Cell::new(true)),
             dragging_from: None,
             style: MapStyle::default(),
+            controls_visible: true,
             symbology: BTreeMap::new(),
             images: ImageCache::default(),
-            simplifications: SimplificationCache::default(),
+            render_cache: RenderCache::default(),
         }
     }
 
@@ -104,12 +106,13 @@ impl MapView {
     pub fn set_tree(&mut self, tree: LayerTree, cx: &mut Context<Self>) {
         self.tree = Arc::new(tree);
         self.symbology.clear();
-        self.simplifications.borrow_mut().clear();
+        self.render_cache.borrow_mut().clear();
         self.fit_pending.set(true);
         cx.notify();
     }
 
     pub fn set_crs(&mut self, target_crs: &str, cx: &mut Context<Self>) -> Result<(), MapError> {
+        self.render_cache.borrow_mut().clear();
         self.change_tree(cx, |tree| tree.reproject(target_crs))
     }
 
@@ -166,6 +169,7 @@ impl MapView {
         layer: VectorLayer,
         cx: &mut Context<Self>,
     ) -> Result<(), LayerTreeError> {
+        self.render_cache.borrow_mut().remove(&id);
         self.change_tree(cx, |tree| tree.update_layer(id, layer))
     }
 
@@ -175,6 +179,7 @@ impl MapView {
         cx: &mut Context<Self>,
     ) -> Result<(), LayerTreeError> {
         self.symbology.remove(&id);
+        self.render_cache.borrow_mut().remove(&id);
         self.change_tree(cx, |tree| tree.remove_layer(id))
     }
 
@@ -236,7 +241,6 @@ impl MapView {
         change: impl FnOnce(&mut LayerTree) -> R,
     ) -> R {
         let result = change(Arc::make_mut(&mut self.tree));
-        self.simplifications.borrow_mut().clear();
         self.fit_pending.set(true);
         cx.notify();
         result
@@ -251,6 +255,13 @@ impl MapView {
         cx.notify();
     }
 
+    /// Show the built-in zoom and fit controls. Host toolbars can hide them
+    /// and call `zoom_by` and `fit` directly.
+    pub fn set_controls_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.controls_visible = visible;
+        cx.notify();
+    }
+
     pub fn layer_symbology(&self, id: LayerId) -> Option<&LayerSymbology> {
         self.symbology.get(&id)
     }
@@ -262,7 +273,7 @@ impl MapView {
         cx: &mut Context<Self>,
     ) {
         self.symbology.insert(id, symbology);
-        self.simplifications.borrow_mut().clear();
+        self.render_cache.borrow_mut().remove(&id);
         cx.notify();
     }
 
@@ -309,9 +320,10 @@ impl Render for MapView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tree = Arc::clone(&self.tree);
         let paint_tree = Arc::clone(&tree);
+        let view = cx.weak_entity();
         let layer_styles = self.symbology.clone();
         let images = Rc::clone(&self.images);
-        let simplifications = Rc::clone(&self.simplifications);
+        let render_cache = Rc::clone(&self.render_cache);
         let viewport = Rc::clone(&self.viewport);
         let canvas_bounds = Rc::clone(&self.canvas_bounds);
         let fit_pending = Rc::clone(&self.fit_pending);
@@ -349,7 +361,7 @@ impl Render for MapView {
                             },
                             move |bounds, viewport, window, cx| {
                                 let visible = viewport.visible_bounds(bounds);
-                                for (layer_index, (layer_id, layer)) in
+                                for (layer_index, (layer_id, _)) in
                                     paint_tree.visible_layer_entries().into_iter().enumerate()
                                 {
                                     let color = Color::new(
@@ -363,13 +375,14 @@ impl Render for MapView {
                                         .unwrap_or_else(|| LayerSymbology::new(color));
                                     paint_layer(
                                         layer_id,
-                                        &layer.features,
+                                        &paint_tree,
+                                        &view,
                                         visible,
                                         &symbology,
                                         viewport,
                                         bounds,
-                                        images.clone(),
-                                        simplifications.clone(),
+                                        &images,
+                                        &render_cache,
                                         window,
                                         cx,
                                     );
@@ -378,18 +391,20 @@ impl Render for MapView {
                         )
                         .size_full(),
                     )
-                    .child(
-                        div()
-                            .absolute()
-                            .right_3()
-                            .bottom_3()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(button("+", cx, |this, cx| this.zoom_by(1.25, cx), style))
-                            .child(button("-", cx, |this, cx| this.zoom_by(0.8, cx), style))
-                            .child(button("Fit", cx, |this, cx| this.fit(cx), style)),
-                    )
+                    .when(self.controls_visible, |map| {
+                        map.child(
+                            div()
+                                .absolute()
+                                .right_3()
+                                .bottom_3()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(button("+", cx, |this, cx| this.zoom_by(1.25, cx), style))
+                                .child(button("-", cx, |this, cx| this.zoom_by(0.8, cx), style))
+                                .child(button("Fit", cx, |this, cx| this.fit(cx), style)),
+                        )
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _, _| {
