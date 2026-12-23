@@ -56,6 +56,17 @@ pub(crate) fn paint_layer(
     cx: &mut App,
 ) {
     let geometries = simplified_geometries(layer_id, features, viewport, simplifications.clone());
+    if paint_quad_points(
+        features,
+        &geometries,
+        visible,
+        symbology,
+        viewport,
+        bounds,
+        window,
+    ) {
+        return;
+    }
     if let Some(style) = StaticStyle::new(symbology)
         && paint_static_layer(
             layer_id,
@@ -274,11 +285,6 @@ fn paint_static_layer(
     simplifications: SimplificationCache,
     window: &mut Window,
 ) -> bool {
-    if paint_static_points(
-        features, geometries, visible, style, viewport, bounds, window,
-    ) {
-        return true;
-    }
     if paint_cached_polygon_layer(
         layer_id,
         features,
@@ -321,30 +327,41 @@ fn paint_static_layer(
     true
 }
 
-fn paint_static_points(
+fn paint_quad_points(
     features: &[Feature],
     geometries: &[Geometry<f64>],
     visible: MapBounds,
-    style: &StaticStyle,
+    symbology: &LayerSymbology,
     viewport: Viewport,
     bounds: Bounds<Pixels>,
     window: &mut Window,
 ) -> bool {
-    if !geometries.iter().all(is_point_geometry) {
+    if !supports_quad_point_rendering(geometries, symbology) {
         return false;
     }
     window.paint_layer(bounds, |window| {
+        let style = &symbology.points;
         for (index, feature) in features.iter().enumerate() {
             if !feature.bounds.intersects(visible) {
                 continue;
             }
+            let size = style.size.evaluate(feature, 8.0).max(0.5);
+            let width = style.lwd.evaluate(feature, 1.0);
+            let fill = style.fill.evaluate(feature, fallback_color());
+            let color = style.col.evaluate(feature, fallback_color());
+            let fill_alpha = style.fill_alpha.evaluate(feature, 1.0);
+            let col_alpha = style.col_alpha.evaluate(feature, 1.0);
             match &geometries[index] {
-                Geometry::Point(point) => {
-                    paint_static_point_quad(point.0, style, viewport, bounds, window)
-                }
+                Geometry::Point(point) => paint_point_quad(
+                    point.0, size, width, fill, color, fill_alpha, col_alpha, viewport, bounds,
+                    window,
+                ),
                 Geometry::MultiPoint(points) => {
                     for point in &points.0 {
-                        paint_static_point_quad(point.0, style, viewport, bounds, window);
+                        paint_point_quad(
+                            point.0, size, width, fill, color, fill_alpha, col_alpha, viewport,
+                            bounds, window,
+                        );
                     }
                 }
                 _ => {}
@@ -354,15 +371,30 @@ fn paint_static_points(
     true
 }
 
-fn paint_static_point_quad(
+fn supports_quad_point_rendering(geometries: &[Geometry<f64>], symbology: &LayerSymbology) -> bool {
+    geometries.iter().all(is_point_geometry)
+        && matches!(
+            symbology.points.shape,
+            SymbolValue::Constant(PointShape::Circle)
+        )
+        && matches!(symbology.points.lty, SymbolValue::Constant(LineType::Solid))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_point_quad(
     coordinate: Coord<f64>,
-    style: &StaticStyle,
+    size: f32,
+    width: f32,
+    fill: Color,
+    color: Color,
+    fill_alpha: f32,
+    col_alpha: f32,
     viewport: Viewport,
     bounds: Bounds<Pixels>,
     window: &mut Window,
 ) {
     let center = viewport.map_to_screen(coordinate, bounds);
-    let radius = px(style.point_size.max(0.5));
+    let radius = px(size);
     if center.x + radius < bounds.origin.x
         || center.x - radius > bounds.bottom_right().x
         || center.y + radius < bounds.origin.y
@@ -378,9 +410,9 @@ fn paint_static_point_quad(
     window.paint_quad(quad(
         point_bounds,
         Corners::all(radius),
-        style.point_fill.gpui(style.point_fill_alpha),
-        px(style.point_lwd),
-        style.point_col.gpui(style.point_col_alpha),
+        fill.gpui(fill_alpha),
+        px(width),
+        color.gpui(col_alpha),
         BorderStyle::default(),
     ));
 }
@@ -1488,6 +1520,21 @@ mod tests {
         assert!(!is_point_geometry(&Geometry::LineString(LineString::from(
             vec![(0.0, 0.0), (1.0, 1.0)]
         ))));
+    }
+
+    #[test]
+    fn mapped_circle_points_keep_the_quad_rendering_path() {
+        let geometries = vec![Geometry::Point(geo_types::Point::new(1.0, 2.0))];
+        let mut style = LayerSymbology::new(Color::new(0x25, 0x63, 0xeb));
+        style.points.fill = SymbolValue::Mapped(crate::symbology::Scale::continuous(
+            "value",
+            [0.0, 1.0],
+            [Color::new(0xff, 0x00, 0x00), Color::new(0x00, 0x00, 0xff)],
+        ));
+        assert!(supports_quad_point_rendering(&geometries, &style));
+
+        style.points.shape = SymbolValue::Constant(PointShape::Square);
+        assert!(!supports_quad_point_rendering(&geometries, &style));
     }
 
     #[test]

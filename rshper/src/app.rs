@@ -1011,20 +1011,15 @@ impl RshperApp {
                 let recent_files = self.recent_files.clone();
                 button
                     .dropdown_menu(move |menu, window, cx| {
-                        menu.item(menu_item(
-                            this.clone(),
-                            "Open",
-                            "file-open",
-                            |this, _, cx| {
-                                this.prompt_open(cx);
-                            },
-                        ))
+                        menu.item(menu_item(this.clone(), "Open", |this, _, cx| {
+                            this.prompt_open(cx);
+                        }))
                         .item(PopupMenuItem::submenu(
                             "Open Recent",
                             recent_menu(this.clone(), recent_files.clone(), false, window, cx),
                         ))
                         .separator()
-                        .item(menu_item(this.clone(), "Add", "file-add", |this, _, cx| {
+                        .item(menu_item(this.clone(), "Add", |this, _, cx| {
                             this.prompt_add_layer(cx);
                         }))
                         .item(PopupMenuItem::submenu(
@@ -1035,7 +1030,6 @@ impl RshperApp {
                         .item(menu_item(
                             this.clone(),
                             "Quit",
-                            "file-quit",
                             |_, _, cx| {
                                 cx.quit();
                             },
@@ -1045,47 +1039,28 @@ impl RshperApp {
             }
             AppMenu::View => button
                 .dropdown_menu(move |menu, _, _| {
-                    menu.item(menu_item(
-                        this.clone(),
-                        "Layers",
-                        "menu-Layers",
-                        |this, _, cx| {
-                            this.toggle_layers_panel(cx);
-                        },
-                    ))
-                    .item(menu_item(
-                        this.clone(),
-                        "Attributes",
-                        "menu-Attributes",
-                        |this, _, cx| {
-                            this.toggle_attributes(cx);
-                        },
-                    ))
-                    .item(menu_item(
-                        this.clone(),
-                        "Symbology",
-                        "menu-Symbology",
-                        |this, _, cx| {
-                            this.toggle_symbology_editor(cx);
-                        },
-                    ))
+                    menu.item(menu_item(this.clone(), "Layers", |this, _, cx| {
+                        this.toggle_layers_panel(cx);
+                    }))
+                    .item(menu_item(this.clone(), "Attributes", |this, _, cx| {
+                        this.toggle_attributes(cx);
+                    }))
+                    .item(menu_item(this.clone(), "Symbology", |this, _, cx| {
+                        this.toggle_symbology_editor(cx);
+                    }))
                     .separator()
                     .item(menu_item(
                         this.clone(),
                         "CRS",
-                        "menu-CRS",
                         |this, window, cx| this.open_crs_picker(window, cx),
                     ))
                 })
                 .into_any_element(),
             AppMenu::Help => button
                 .dropdown_menu(move |menu, _, _| {
-                    menu.item(menu_item(
-                        this.clone(),
-                        "About",
-                        "help-about",
-                        |this, window, cx| this.open_about(window, cx),
-                    ))
+                    menu.item(menu_item(this.clone(), "About", |this, window, cx| {
+                        this.open_about(window, cx)
+                    }))
                 })
                 .into_any_element(),
         }
@@ -1095,23 +1070,10 @@ impl RshperApp {
 fn menu_item(
     this: Entity<RshperApp>,
     label: &'static str,
-    selector: &'static str,
     on_click: impl Fn(&mut RshperApp, &mut Window, &mut Context<RshperApp>) + Clone + 'static,
 ) -> PopupMenuItem {
-    PopupMenuItem::element(move |_, _| {
-        let this = this.clone();
-        let on_click = on_click.clone();
-        div()
-            .id(selector)
-            .debug_selector(|| selector.into())
-            .px_2()
-            .py_0()
-            .text_xs()
-            .hover(|style| style.bg(HOVER))
-            .child(label)
-            .on_click(move |_, window, cx| {
-                this.update(cx, |this, cx| on_click(this, window, cx));
-            })
+    PopupMenuItem::new(label).on_click(move |_, window, cx| {
+        this.update(cx, |this, cx| on_click(this, window, cx));
     })
 }
 
@@ -1128,45 +1090,19 @@ fn recent_menu(
         } else {
             menu
         };
-        let prefix = if add { "add-recent" } else { "recent" };
         files.into_iter().fold(menu, |menu, path| {
-            let label = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let selector = SharedString::from(format!("{prefix}-{}", path.display()));
-            menu.item(PopupMenuItem::element({
-                let this = this.clone();
-                move |_, _| {
-                    let this = this.clone();
-                    div()
-                        .id(selector.clone())
-                        .debug_selector(|| selector.to_string())
-                        .px_2()
-                        .pl_6()
-                        .text_xs()
-                        .child(label.clone())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(MUTED)
-                                .child(path.display().to_string()),
-                        )
-                        .on_click({
-                            let path = path.clone();
-                            move |_, _, cx| {
-                                this.update(cx, |this, cx| {
-                                    if add {
-                                        this.add_layer_async(path.clone(), cx);
-                                    } else {
-                                        this.open_async(path.clone(), cx);
-                                    }
-                                });
-                            }
-                        })
-                }
-            }))
+            let this = this.clone();
+            menu.item(
+                PopupMenuItem::new(path.display().to_string()).on_click(move |_, _, cx| {
+                    this.update(cx, |this, cx| {
+                        if add {
+                            this.add_layer_async(path.clone(), cx);
+                        } else {
+                            this.open_async(path.clone(), cx);
+                        }
+                    });
+                }),
+            )
         })
     })
 }
@@ -1320,8 +1256,7 @@ mod tests {
 
         let view_menu = cx.debug_bounds("menu-View").expect("View menu");
         cx.simulate_click(view_menu.center(), Default::default());
-        let layers_menu = cx.debug_bounds("menu-Layers").expect("layers menu");
-        cx.simulate_click(layers_menu.center(), Default::default());
+        cx.simulate_keystrokes("down enter");
         let layer = cx.debug_bounds("layer-1").expect("layer button");
         cx.simulate_click(layer.center(), Default::default());
         assert_eq!(
@@ -1361,8 +1296,7 @@ mod tests {
         );
         let view_menu = cx.debug_bounds("menu-View").expect("View menu");
         cx.simulate_click(view_menu.center(), Default::default());
-        let menu = cx.debug_bounds("menu-CRS").expect("CRS menu");
-        cx.simulate_click(menu.center(), Default::default());
+        cx.simulate_keystrokes("down down down down enter");
         assert!(cx.read(|cx| view.read(cx).crs_picker_open));
         cx.simulate_keystrokes("escape");
         assert!(!cx.read(|cx| view.read(cx).crs_picker_open));
@@ -1388,8 +1322,7 @@ mod tests {
 
         let view_menu = cx.debug_bounds("menu-View").expect("View menu");
         cx.simulate_click(view_menu.center(), Default::default());
-        let menu = cx.debug_bounds("menu-Attributes").expect("attributes menu");
-        cx.simulate_click(menu.center(), Default::default());
+        cx.simulate_keystrokes("down down enter");
         assert!(cx.read(|cx| view.read(cx).attributes_open));
         assert!(cx.debug_bounds("attribute-cell-0-name").is_some());
         assert!(cx.debug_bounds("attribute-cell-0-note").is_some());
@@ -1412,13 +1345,12 @@ mod tests {
         assert!(!cx.read(|cx| view.read(cx).attributes_open));
         let view_menu = cx.debug_bounds("menu-View").expect("View menu");
         cx.simulate_click(view_menu.center(), Default::default());
-        cx.simulate_click(menu.center(), Default::default());
+        cx.simulate_keystrokes("down down enter");
         assert!(cx.read(|cx| view.read(cx).attributes_open));
 
         let view_menu = cx.debug_bounds("menu-View").expect("View menu");
         cx.simulate_click(view_menu.center(), Default::default());
-        let layers_menu = cx.debug_bounds("menu-Layers").expect("layers menu");
-        cx.simulate_click(layers_menu.center(), Default::default());
+        cx.simulate_keystrokes("down enter");
         let layer = cx.debug_bounds("layer-select-1").expect("select layer");
         cx.simulate_click(layer.center(), Default::default());
         assert!(cx.read(|cx| view.read(cx).attributes_open));
@@ -1445,8 +1377,7 @@ mod tests {
 
         let view_menu = cx.debug_bounds("menu-View").expect("View menu");
         cx.simulate_click(view_menu.center(), Default::default());
-        let menu = cx.debug_bounds("menu-Symbology").expect("symbology menu");
-        cx.simulate_click(menu.center(), Default::default());
+        cx.simulate_keystrokes("down down down enter");
         assert!(cx.read(|cx| view.read(cx).symbology_editor.open));
         assert!(cx.debug_bounds("Fill-attribute-select").is_none());
 
@@ -1601,8 +1532,7 @@ mod tests {
         });
         let view_menu = cx.debug_bounds("menu-View").expect("View menu");
         cx.simulate_click(view_menu.center(), Default::default());
-        let menu = cx.debug_bounds("menu-Symbology").expect("symbology menu");
-        cx.simulate_click(menu.center(), Default::default());
+        cx.simulate_keystrokes("down down down enter");
 
         let classified = cx
             .debug_bounds("Fill-mapping-Classified")
@@ -1758,11 +1688,7 @@ mod tests {
 
         let file_menu = cx.debug_bounds("menu-File").expect("File menu");
         cx.simulate_click(file_menu.center(), Default::default());
-        assert!(cx.debug_bounds("file-open").is_some());
-        assert!(cx.debug_bounds("file-add").is_some());
-        assert!(cx.debug_bounds("file-quit").is_some());
-        cx.simulate_keystrokes("escape");
-        view.update(cx, |app, cx| app.open_async(attributes.clone(), cx));
+        cx.simulate_keystrokes("down down right down enter");
         cx.run_until_parked();
 
         assert_eq!(
@@ -1794,14 +1720,11 @@ mod tests {
 
         let file_menu = cx.debug_bounds("menu-File").expect("File menu");
         cx.simulate_click(file_menu.center(), Default::default());
-        assert!(cx.debug_bounds("file-open").is_some());
         cx.simulate_click(gpui_kit::point(px(650.0), px(400.0)), Default::default());
-        assert!(cx.debug_bounds("file-open").is_none());
 
         let help_menu = cx.debug_bounds("menu-Help").expect("Help menu");
         cx.simulate_click(help_menu.center(), Default::default());
-        let about = cx.debug_bounds("help-about").expect("About menu");
-        cx.simulate_click(about.center(), Default::default());
+        cx.simulate_keystrokes("down enter");
         assert!(cx.read(|cx| view.read(cx).about_open));
         let close = cx.debug_bounds("about-close").expect("close About");
         cx.simulate_click(close.center(), Default::default());
@@ -1809,8 +1732,7 @@ mod tests {
 
         let help_menu = cx.debug_bounds("menu-Help").expect("Help menu");
         cx.simulate_click(help_menu.center(), Default::default());
-        let about = cx.debug_bounds("help-about").expect("About menu");
-        cx.simulate_click(about.center(), Default::default());
+        cx.simulate_keystrokes("down enter");
         cx.simulate_keystrokes("escape");
         assert!(!cx.read(|cx| view.read(cx).about_open));
     }
@@ -1872,9 +1794,7 @@ mod tests {
 
         let file_menu = cx.debug_bounds("menu-File").expect("File menu");
         cx.simulate_click(file_menu.center(), Default::default());
-        assert!(cx.debug_bounds("file-add").is_some());
-        cx.simulate_keystrokes("escape");
-        view.update(cx, |app, cx| app.add_layer_async(demo.clone(), cx));
+        cx.simulate_keystrokes("down down down down right down enter");
         cx.run_until_parked();
 
         assert!(cx.read(|cx| view.read(cx).error.is_none()));
@@ -1942,8 +1862,7 @@ mod tests {
         assert!(!cx.read(|cx| view.read(cx).attributes_open));
         let view_menu = cx.debug_bounds("menu-View").expect("View menu");
         cx.simulate_click(view_menu.center(), Default::default());
-        let menu = cx.debug_bounds("menu-Layers").expect("layers menu");
-        cx.simulate_click(menu.center(), Default::default());
+        cx.simulate_keystrokes("down enter");
         assert!(cx.read(|cx| view.read(cx).layers_panel_open));
 
         let close = cx.debug_bounds("layers-close").expect("close layer tree");
@@ -1951,8 +1870,7 @@ mod tests {
         assert!(!cx.read(|cx| view.read(cx).layers_panel_open));
         let view_menu = cx.debug_bounds("menu-View").expect("View menu");
         cx.simulate_click(view_menu.center(), Default::default());
-        let menu = cx.debug_bounds("menu-Layers").expect("layers menu");
-        cx.simulate_click(menu.center(), Default::default());
+        cx.simulate_keystrokes("down enter");
         assert!(cx.read(|cx| view.read(cx).layers_panel_open));
         assert!(cx.debug_bounds("layer-1").is_some());
 
