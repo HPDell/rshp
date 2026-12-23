@@ -6191,6 +6191,7 @@ dependencies = [
 name = "rshper"
 version = "0.2.0"
 dependencies = [
+ "geo-types",
  "gpui-kit",
  "proj-sys",
  "rshp",

@@ -1,21 +1,23 @@
 use std::{
     collections::HashSet,
     fs,
+    hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
 };
 
 use gpui_kit::{
-    AnyElement, Context, Decorations, Entity, PathPromptOptions, Render, SharedString, Window,
+    AnyElement, Context, Entity, PathPromptOptions, Render, SharedString, Window,
     component::{
-        Sizable, TitleBar, WindowExt,
-        button::{Button, ButtonVariants},
+        ActiveTheme, Disableable, Icon, IconName, Sizable, TitleBar, WindowExt,
+        button::{Button, ButtonVariants, Toggle},
         checkbox::Checkbox,
         command::{Command, CommandItem, CommandState},
+        label::Label,
         list::ListItem,
         menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         status_bar::StatusBar,
         table::{Column, DataTable, TableDelegate, TableState},
-        toolbar::Toolbar,
+        toolbar::{Toolbar, ToolbarGroup},
         tree::{TreeItem, TreeState, tree},
     },
     div,
@@ -23,17 +25,19 @@ use gpui_kit::{
     px,
 };
 use rshp::{
-    CrsInfo, Feature, GroupId, LayerId, LayerTree, LayerTreeNode, LoadOptions, MapError, MapView,
-    VectorDataset,
+    CrsInfo, Feature, GroupId, LayerId, LayerTree, LayerTreeNode, LoadOptions, MapError, MapStyle,
+    MapView, VectorDataset,
+    symbology::{Color, LayerSymbology, MappingMethod},
 };
 
 use crate::{
     crs::{CrsDatabase, CrsEntry},
-    symbology::SymbologyEditor,
-    theme::*,
+    symbology::{SymbologyEditor, SymbologyTab},
+    theme::panel_header,
 };
 
 const ATTRIBUTE_PAGE_SIZE: usize = 10;
+const CRS_RESULT_LIMIT: usize = 100;
 const MAX_RECENT_FILES: usize = 8;
 
 struct AttributeTable {
@@ -139,6 +143,7 @@ pub struct RshperApp {
     attribute_page: usize,
     attribute_table: Option<Entity<TableState<AttributeTable>>>,
     attribute_table_layer: Option<LayerId>,
+    attribute_table_page: usize,
     layers_panel_open: bool,
     collapsed_groups: HashSet<GroupId>,
     pub(crate) symbology_editor: SymbologyEditor,
@@ -164,11 +169,7 @@ impl RshperApp {
             Err(error) => (CrsDatabase::default(), Some(error.to_string())),
         };
         let map = cx.new(|_| MapView::from_tree(LayerTree::new("No file")));
-        map.update(cx, |map, cx| {
-            let mut style = map.style();
-            style.background = EDITOR.into();
-            map.set_style(style, cx);
-        });
+        map.update(cx, |map, cx| map.set_controls_visible(false, cx));
         Self {
             map,
             layer_tree_state: cx.new(|cx| TreeState::new(cx).items(Vec::new())),
@@ -185,6 +186,7 @@ impl RshperApp {
             attribute_page: 0,
             attribute_table: None,
             attribute_table_layer: None,
+            attribute_table_page: 0,
             layers_panel_open: false,
             collapsed_groups: HashSet::new(),
             symbology_editor: SymbologyEditor::default(),
@@ -274,12 +276,21 @@ impl RshperApp {
         cx: &mut Context<Self>,
     ) {
         let tree = tree_from_dataset(dataset);
+        let layer_ids = tree.layers().map(|node| node.id).collect::<Vec<_>>();
         self.selected_layer = tree.layers().next().map(|node| node.id);
         self.layers_panel_open = tree.layers().count() > 1;
         self.attributes_open = false;
         self.attribute_page = 0;
+        self.attribute_table = None;
+        self.symbology_editor.field_types.clear();
         self.collapsed_groups.clear();
-        self.map.update(cx, |map, cx| map.set_tree(tree, cx));
+        self.map.update(cx, |map, cx| {
+            map.set_tree(tree, cx);
+            for id in layer_ids {
+                map.set_layer_symbology(id, LayerSymbology::new(random_layer_color(id)), cx);
+            }
+        });
+        self.reset_color_editor();
         self.crs = Some(selected_crs);
         self.remember_recent_file(path);
         self.current_file = Some(path.to_path_buf());
@@ -303,6 +314,7 @@ impl RshperApp {
             let root = map.tree().root();
             for (index, layer) in dataset.layers.into_iter().enumerate() {
                 let id = map.add_layer(root, layer, cx)?;
+                map.set_layer_symbology(id, LayerSymbology::new(random_layer_color(id)), cx);
                 map.set_layer_visible(id, index == 0, cx)?;
                 if index == 0 {
                     first_added = Some(id);
@@ -311,6 +323,7 @@ impl RshperApp {
             Ok::<(), rshp::LayerTreeError>(())
         })?;
         self.selected_layer = first_added;
+        self.reset_color_editor();
         self.layers_panel_open = self.map.read(cx).tree().layers().count() > 1;
         self.attributes_open = false;
         self.attribute_page = 0;
@@ -319,6 +332,20 @@ impl RshperApp {
         self.loading = false;
         self.error = None;
         Ok(())
+    }
+
+    fn reset_color_editor(&mut self) {
+        self.symbology_editor.select_size_style(None);
+        for tab in [
+            SymbologyTab::Fill,
+            SymbologyTab::Color,
+            SymbologyTab::Pattern,
+        ] {
+            self.symbology_editor
+                .methods
+                .insert(tab, MappingMethod::Constant);
+        }
+        self.symbology_editor.color_pickers.clear();
     }
 
     fn remember_recent_file(&mut self, path: &Path) {
@@ -421,71 +448,63 @@ impl RshperApp {
         window.open_dialog(cx, move |dialog, _, _| {
             let state = state.clone();
             let this = this.clone();
+            let close = this.clone();
             dialog
                 .close_button(false)
                 .p_0()
                 .content(move |content, _, cx| {
-                    let query = this.read(cx).crs_query.clone();
-                    let entries = this
-                        .read(cx)
-                        .crs_database
-                        .search(&query)
+                    let app = this.read(cx);
+                    let mut entries = app.crs_database.search(&app.crs_query)
+                        .take(CRS_RESULT_LIMIT + 1)
                         .cloned()
                         .collect::<Vec<_>>();
-                    content.child(
-                        Command::new(&state)
-                            .placeholder("Type a CRS code, name, area, or projection")
-                            .items(entries.into_iter().map(|entry| {
-                                CommandItem::new()
-                                    .label(format!(
-                                        "{} | {}{}",
-                                        entry.info.label,
-                                        entry.name,
-                                        if entry.deprecated {
-                                            " (deprecated)"
-                                        } else {
-                                            ""
-                                        },
-                                    ))
-                                    .keywords([
-                                        entry.info.label.clone(),
-                                        entry.name.clone(),
-                                        entry.area.clone().unwrap_or_default(),
-                                        entry.projection.clone().unwrap_or_default(),
-                                    ])
-                            }))
-                            .on_query({
-                                let this = this.clone();
-                                move |query, _, cx| {
-                                    this.update(cx, |this, _| {
-                                        this.crs_query = query.to_string();
-                                    });
-                                }
-                            })
-                            .on_confirm({
-                                let this = this.clone();
-                                let entries = this
-                                    .read(cx)
-                                    .crs_database
-                                    .search(&this.read(cx).crs_query.clone())
-                                    .cloned()
-                                    .collect::<Vec<_>>();
-                                move |index, window, cx| {
-                                    if let Some(entry) = entries.get(index.row).cloned() {
-                                        this.update(cx, |this, cx| this.select_crs(entry, cx));
+                    let has_more = entries.len() > CRS_RESULT_LIMIT;
+                    entries.truncate(CRS_RESULT_LIMIT);
+                    let items = entries.iter().map(|entry| {
+                        CommandItem::new().label(format!(
+                            "{} · {}{}",
+                            entry.info.label,
+                            entry.name,
+                            if entry.deprecated { " (deprecated)" } else { "" },
+                        ))
+                    }).collect::<Vec<_>>();
+                    content
+                        .child(
+                            Command::new(&state)
+                                .placeholder("Search by CRS code, name, area, or projection")
+                                .filterable(false)
+                                .items(items)
+                                .on_query({
+                                    let this = this.clone();
+                                    move |query, window, cx| {
+                                        this.update(cx, |this, cx| {
+                                            this.crs_query = query.to_string();
+                                            cx.notify();
+                                        });
+                                        window.refresh();
                                     }
-                                    window.close_dialog(cx);
-                                }
-                            })
-                            .on_cancel({
-                                let this = this.clone();
-                                move |_, cx| {
-                                    this.update(cx, |this, _| {
-                                        this.crs_picker_open = false;
-                                    });
-                                }
-                            }),
-                    )
+                                })
+                                .on_confirm({
+                                    let this = this.clone();
+                                    move |index, window, cx| {
+                                        if let Some(entry) = entries.get(index.row).cloned()
+                                            && this.update(cx, |this, cx| this.select_crs(entry, cx))
+                                        {
+                                            window.close_dialog(cx);
+                                        }
+                                    }
+                                })
+                                .on_cancel(|window, cx| window.close_dialog(cx)),
+                        )
+                        .when(has_more, |content| {
+                            content.child(div().px_3().py_2().child(
+                                Label::new(format!("Showing the first {CRS_RESULT_LIMIT} matches. Refine your search."))
+                                    .text_xs().text_color(cx.theme().muted_foreground),
+                            ))
+                        })
+                })
+                .on_close(move |_, _, cx| {
+                    close.update(cx, |this, _| this.crs_picker_open = false);
                 })
         });
         focus_state.update(cx, |state, cx| state.focus(window, cx));
@@ -534,11 +553,12 @@ impl RshperApp {
         cx.notify();
     }
 
-    fn select_crs(&mut self, entry: CrsEntry, cx: &mut Context<Self>) {
-        if self.set_crs(&entry.info.definition, &entry.info.label, cx) {
+    fn select_crs(&mut self, entry: CrsEntry, cx: &mut Context<Self>) -> bool {
+        let changed = self.set_crs(&entry.info.definition, &entry.info.label, cx);
+        if changed {
             self.crs_picker_open = false;
         }
-        cx.notify();
+        changed
     }
 
     fn toggle_layers_panel(&mut self, cx: &mut Context<Self>) {
@@ -579,133 +599,116 @@ impl RshperApp {
             state.set_items(nodes, cx);
         });
 
+        let theme = cx.theme();
         div()
-            .w_56()
+            .w(px(240.0))
             .h_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
             .border_r_1()
-            .border_color(BORDER)
-            .bg(TOOLBAR)
+            .border_color(theme.sidebar_border)
+            .bg(theme.sidebar)
+            .text_color(theme.sidebar_foreground)
             .child(
-                div()
-                    .h_8()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_2()
-                    .border_b_1()
-                    .border_color(BORDER_VARIANT)
-                    .child(
-                        div()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("Layers"),
-                    )
-                    .child(
-                        Button::new("layers-close")
-                            .ghost()
-                            .xsmall()
-                            .label("Hide")
-                            .debug_selector(|| "layers-close".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_layers_panel(cx);
-                            })),
-                    ),
+                panel_header("Layers", cx).child(
+                    Button::new("layers-close")
+                        .ghost()
+                        .xsmall()
+                        .label("Hide")
+                        .debug_selector(|| "layers-close".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_layers_panel(cx);
+                        })),
+                ),
             )
-            .child(
-                div()
-                    .id("layer-tree")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_2()
-                    .child(tree(&self.layer_tree_state, {
-                        let selected_layer = self.selected_layer;
-                        let this = cx.entity();
-                        move |ix, entry, _, _, _| {
-                            let item = entry.item();
-                            let id = item
-                                .id
-                                .rsplit_once('-')
-                                .and_then(|(_, id)| id.parse::<u64>().ok())
-                                .map(LayerId)
-                                .unwrap_or(LayerId(0));
-                            let is_group = entry.is_folder();
-                            let selector = if is_group {
-                                format!("group-toggle-{}", id.0)
-                            } else {
-                                format!("layer-select-{}", id.0)
-                            };
-                            let checkbox_selector = if is_group {
-                                format!("group-visible-{}", id.0)
-                            } else {
-                                format!("layer-{}", id.0)
-                            };
-                            let selected = !is_group && selected_layer == Some(id);
-                            let group_id = GroupId(id.0);
-                            let visible = !entry.is_disabled();
-                            ListItem::new(ix)
-                                .selected(selected)
-                                .pl(px(8.0 + entry.depth() as f32 * 16.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            Checkbox::new(checkbox_selector.clone())
-                                                .debug_selector(|| checkbox_selector)
-                                                .checked(visible)
-                                                .on_change({
-                                                    let this = this.clone();
-                                                    move |_, _, app| {
-                                                        this.update(app, |this, cx| {
-                                                            if is_group {
-                                                                this.toggle_group_visible(
-                                                                    group_id, !visible, cx,
-                                                                );
-                                                            } else {
-                                                                this.toggle_layer(id, !visible, cx);
-                                                            }
-                                                        });
-                                                    }
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(selector.clone()))
-                                                .ghost()
-                                                .xsmall()
-                                                .debug_selector(|| selector.to_string())
-                                                .label(if is_group {
-                                                    format!(
-                                                        "{} {}",
-                                                        if entry.is_expanded() { "-" } else { "+" },
-                                                        item.label
-                                                    )
-                                                } else {
-                                                    item.label.to_string()
-                                                })
-                                                .on_click({
-                                                    let this = this.clone();
-                                                    move |_, _, app| {
-                                                        this.update(app, |this, cx| {
-                                                            if is_group {
-                                                                this.toggle_group_collapsed(
-                                                                    group_id, cx,
-                                                                );
-                                                            } else {
-                                                                this.select_layer(id, cx);
-                                                            }
-                                                        });
-                                                    }
-                                                }),
-                                        ),
-                                )
-                        }
-                    })),
-            )
+            .child(div().id("layer-tree").flex_1().min_h_0().p_2().child(tree(
+                &self.layer_tree_state,
+                {
+                    let selected_layer = self.selected_layer;
+                    let this = cx.entity();
+                    move |ix, entry, _, _, _| {
+                        let item = entry.item();
+                        let id = item
+                            .id
+                            .rsplit_once('-')
+                            .and_then(|(_, id)| id.parse::<u64>().ok())
+                            .map(LayerId)
+                            .unwrap_or(LayerId(0));
+                        let is_group = entry.is_folder();
+                        let selector = if is_group {
+                            format!("group-toggle-{}", id.0)
+                        } else {
+                            format!("layer-select-{}", id.0)
+                        };
+                        let checkbox_selector = if is_group {
+                            format!("group-visible-{}", id.0)
+                        } else {
+                            format!("layer-{}", id.0)
+                        };
+                        let selected = !is_group && selected_layer == Some(id);
+                        let group_id = GroupId(id.0);
+                        let visible = !entry.is_disabled();
+                        ListItem::new(ix)
+                            .selected(selected)
+                            .pl(px(8.0 + entry.depth() as f32 * 16.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Checkbox::new(checkbox_selector.clone())
+                                            .debug_selector(|| checkbox_selector)
+                                            .checked(visible)
+                                            .on_change({
+                                                let this = this.clone();
+                                                move |_, _, app| {
+                                                    this.update(app, |this, cx| {
+                                                        if is_group {
+                                                            this.toggle_group_visible(
+                                                                group_id, !visible, cx,
+                                                            );
+                                                        } else {
+                                                            this.toggle_layer(id, !visible, cx);
+                                                        }
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(selector.clone()))
+                                            .ghost()
+                                            .xsmall()
+                                            .debug_selector(|| selector.to_string())
+                                            .label(if is_group {
+                                                format!(
+                                                    "{} {}",
+                                                    if entry.is_expanded() { "-" } else { "+" },
+                                                    item.label
+                                                )
+                                            } else {
+                                                item.label.to_string()
+                                            })
+                                            .on_click({
+                                                let this = this.clone();
+                                                move |_, _, app| {
+                                                    this.update(app, |this, cx| {
+                                                        if is_group {
+                                                            this.toggle_group_collapsed(
+                                                                group_id, cx,
+                                                            );
+                                                        } else {
+                                                            this.select_layer(id, cx);
+                                                        }
+                                                    });
+                                                }
+                                            }),
+                                    ),
+                            )
+                    }
+                },
+            )))
     }
 
     fn tree_item(&self, node: LayerTreeNode, cx: &Context<Self>) -> TreeItem {
@@ -746,6 +749,10 @@ impl RshperApp {
     }
 
     fn select_layer(&mut self, id: LayerId, cx: &mut Context<Self>) {
+        if self.selected_layer != Some(id) {
+            self.symbology_editor
+                .select_size_style(self.map.read(cx).layer_symbology(id));
+        }
         self.selected_layer = Some(id);
         self.attributes_open = true;
         self.attribute_page = 0;
@@ -777,37 +784,37 @@ impl RshperApp {
         let page_count = total.div_ceil(ATTRIBUTE_PAGE_SIZE).max(1);
         self.attribute_page = self.attribute_page.min(page_count - 1);
         let page = self.attribute_page;
-        let features = self
-            .selected_layer
-            .and_then(|id| self.map.read(cx).tree().layer(id))
-            .map(|layer| {
-                layer
-                    .features
-                    .iter()
-                    .skip(page * ATTRIBUTE_PAGE_SIZE)
-                    .take(ATTRIBUTE_PAGE_SIZE)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-
-        if self.attribute_table_layer != self.selected_layer {
-            self.attribute_table_layer = self.selected_layer;
-            self.attribute_table = Some(cx.new(|cx| {
-                TableState::new(
-                    AttributeTable::new(fields.clone(), features.clone()),
-                    window,
-                    cx,
-                )
-            }));
-        } else if let Some(table) = &self.attribute_table {
-            table.update(cx, |table, cx| {
-                table
-                    .delegate_mut()
-                    .set_data(fields.clone(), features.clone());
-                cx.notify();
-            });
+        let rebuild =
+            self.attribute_table.is_none() || self.attribute_table_layer != self.selected_layer;
+        if rebuild || self.attribute_table_page != page {
+            let features = self
+                .selected_layer
+                .and_then(|id| self.map.read(cx).layer(id))
+                .map(|layer| {
+                    layer
+                        .features
+                        .iter()
+                        .skip(page * ATTRIBUTE_PAGE_SIZE)
+                        .take(ATTRIBUTE_PAGE_SIZE)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if rebuild {
+                self.attribute_table_layer = self.selected_layer;
+                self.attribute_table =
+                    Some(cx.new(|cx| {
+                        TableState::new(AttributeTable::new(fields, features), window, cx)
+                    }));
+            } else if let Some(table) = &self.attribute_table {
+                table.update(cx, |table, cx| {
+                    table.delegate_mut().set_data(fields, features);
+                    table.scroll_to_row(0, cx);
+                });
+            }
+            self.attribute_table_page = page;
         }
+        let theme = cx.theme();
 
         div()
             .h_80()
@@ -816,30 +823,20 @@ impl RshperApp {
             .flex()
             .flex_col()
             .border_t_1()
-            .border_color(BORDER)
-            .bg(TOOLBAR)
+            .border_color(theme.border)
+            .bg(theme.background)
             .child(
-                div()
-                    .h_8()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_2()
-                    .border_b_1()
-                    .border_color(BORDER_VARIANT)
-                    .child(format!("Attributes | {layer_name} | {total} features"))
-                    .child(
-                        Button::new("attributes-close")
-                            .ghost()
-                            .xsmall()
-                            .label("Hide")
-                            .debug_selector(|| "attributes-close".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.attributes_open = false;
-                                cx.notify();
-                            })),
-                    ),
+                panel_header(format!("Attributes · {layer_name} · {total} features"), cx).child(
+                    Button::new("attributes-close")
+                        .ghost()
+                        .xsmall()
+                        .label("Hide")
+                        .debug_selector(|| "attributes-close".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.attributes_open = false;
+                            cx.notify();
+                        })),
+                ),
             )
             .child(
                 div().id("attributes-table").flex_1().min_h_0().child(
@@ -857,7 +854,9 @@ impl RshperApp {
             )
             .child(
                 div()
-                    .h_6()
+                    .h_8()
+                    .border_t_1()
+                    .border_color(theme.border)
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -868,6 +867,7 @@ impl RshperApp {
                             .ghost()
                             .xsmall()
                             .label("Previous")
+                            .disabled(page == 0)
                             .debug_selector(|| "attributes-previous".into())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.attribute_page = this.attribute_page.saturating_sub(1);
@@ -880,6 +880,7 @@ impl RshperApp {
                             .ghost()
                             .xsmall()
                             .label("Next")
+                            .disabled(page + 1 == page_count)
                             .debug_selector(|| "attributes-next".into())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.attribute_page = (this.attribute_page + 1).min(page_count - 1);
@@ -902,26 +903,42 @@ impl RshperApp {
 
 impl Render for RshperApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tree = self.map.read(cx).tree();
+        let has_data = tree.layers().next().is_some();
+        let feature_count = tree.feature_count();
         let status = if self.loading {
-            "Loading vector data...".into()
+            "Loading vector data…".into()
         } else {
             self.error.clone().unwrap_or_else(|| {
                 self.current_file
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "Open a vector file to begin".into())
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|name| format!("{} · {feature_count} features", name.to_string_lossy()))
+                    .unwrap_or_else(|| "No dataset open".into())
             })
         };
+        let theme = cx.theme();
+        let background = theme.background;
+        let foreground = theme.foreground;
+        let status_color = if self.error.is_some() && !self.loading {
+            theme.danger
+        } else {
+            theme.muted_foreground
+        };
+        let border = theme.border;
+        let map_style = MapStyle {
+            background,
+            ..MapStyle::default()
+        };
+        if self.map.read(cx).style().background != background {
+            self.map.update(cx, |map, cx| map.set_style(map_style, cx));
+        }
         let crs_status = self
             .crs
             .as_ref()
             .map(|crs| crs.label.clone())
             .unwrap_or_else(|| "None".into());
-        let titlebar = if matches!(window.window_decorations(), Decorations::Client { .. }) {
-            Some(render_titlebar())
-        } else {
-            None
-        };
+        let title = self.layer_title(cx);
         let symbology_editor = if self.symbology_editor.open {
             Some(self.render_symbology_editor(window, cx))
         } else {
@@ -943,17 +960,24 @@ impl Render for RshperApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(BACKGROUND)
-            .text_color(TEXT)
-            .children(titlebar)
-            .child(self.render_menu_bar(cx))
+            .bg(background)
+            .text_color(foreground)
+            .child(self.render_titlebar(title, cx))
+            .child(self.render_toolbar(has_data, cx))
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .children(layers_panel)
-                    .child(div().flex_1().min_w_0().child(self.map.clone()))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.map.clone())
+                            .when(!has_data, |map| map.child(self.render_empty_state(cx))),
+                    )
                     .children(symbology_editor),
             )
             .children(attributes)
@@ -962,14 +986,15 @@ impl Render for RshperApp {
                     .w_full()
                     .flex_shrink_0()
                     .border_t_1()
-                    .border_color(BORDER)
-                    .bg(TOOLBAR)
-                    .left(status)
+                    .border_color(border)
+                    .left(Label::new(status).text_color(status_color).truncate())
                     .right(
                         Button::new("status-crs")
                             .ghost()
                             .xsmall()
+                            .icon(IconName::Globe)
                             .label(crs_status)
+                            .tooltip("Choose coordinate reference system")
                             .debug_selector(|| "status-crs".into())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_crs_picker(window, cx);
@@ -980,18 +1005,181 @@ impl Render for RshperApp {
 }
 
 impl RshperApp {
-    fn render_menu_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        Toolbar::new("menu-bar")
+    fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                Icon::new(IconName::Map)
+                    .size(px(32.0))
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                Label::new("Open a vector dataset")
+                    .text_lg()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD),
+            )
+            .child(
+                Label::new("GeoPackage, Shapefile, GeoJSON, and other GDAL formats")
+                    .text_color(cx.theme().muted_foreground),
+            )
+            .child(
+                Button::new("open-empty")
+                    .icon(IconName::FolderOpen)
+                    .label("Open file")
+                    .primary()
+                    .loading(self.loading)
+                    .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx))),
+            )
+    }
+
+    fn layer_title(&self, cx: &gpui_kit::App) -> SharedString {
+        self.selected_layer
+            .and_then(|id| self.map.read(cx).layer(id))
+            .map(|layer| SharedString::from(layer.name.clone()))
+            .unwrap_or_else(|| "rshper".into())
+    }
+
+    fn render_titlebar(
+        &mut self,
+        title: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let menu = Toolbar::new("menu-bar")
             .xsmall()
-            .w_full()
             .flex_shrink_0()
-            .border_b_1()
-            .border_color(BORDER)
-            .bg(TOOLBAR)
             .content(self.top_menu_button(AppMenu::File, cx))
             .content(self.top_menu_button(AppMenu::View, cx))
-            .content(self.top_menu_button(AppMenu::Help, cx))
-            .into_any_element()
+            .content(self.top_menu_button(AppMenu::Help, cx));
+        div()
+            .relative()
+            .w_full()
+            .flex_shrink_0()
+            .child(TitleBar::new().w_full().child(div().occlude().child(menu)))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    // Reserve the same space on both sides to center over the window.
+                    .px(px(216.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Label::new(title)
+                            .max_w_full()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .truncate(),
+                    ),
+            )
+    }
+
+    fn render_toolbar(
+        &mut self,
+        has_data: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let map_controls = Toolbar::new("map-toolbar")
+            .small()
+            .w_full()
+            .flex_shrink_0()
+            .px_3()
+            .py_2()
+            .content(
+                ToolbarGroup::new("dataset-actions")
+                    .label("Dataset")
+                    .child(
+                        Button::new("open-file")
+                            .primary()
+                            .icon(IconName::FolderOpen)
+                            .label("Open")
+                            .loading(self.loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.prompt_open(cx))),
+                    )
+                    .child(
+                        Button::new("add-layer")
+                            .outline()
+                            .icon(IconName::Plus)
+                            .label("Add layer")
+                            .disabled(self.loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.prompt_add_layer(cx))),
+                    ),
+            )
+            .content(div().flex_1())
+            .content(
+                ToolbarGroup::new("map-panels")
+                    .label("Panels")
+                    .child(
+                        Toggle::new("show-layers")
+                            .icon(IconName::PanelLeft)
+                            .tooltip("Layers")
+                            .checked(self.layers_panel_open)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_layers_panel(cx))),
+                    )
+                    .child(
+                        Toggle::new("show-attributes")
+                            .icon(IconName::PanelBottom)
+                            .tooltip("Attributes")
+                            .checked(self.attributes_open)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_attributes(cx))),
+                    )
+                    .child(
+                        Toggle::new("show-symbology")
+                            .icon(IconName::Palette)
+                            .tooltip("Symbology")
+                            .checked(self.symbology_editor.open)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.toggle_symbology_editor(cx)),
+                            ),
+                    ),
+            )
+            .content(
+                ToolbarGroup::new("zoom-actions")
+                    .label("Map zoom")
+                    .child(
+                        Button::new("zoom-out")
+                            .ghost()
+                            .icon(IconName::Minus)
+                            .tooltip("Zoom out")
+                            .disabled(!has_data)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.map.update(cx, |map, cx| map.zoom_by(0.8, cx));
+                            })),
+                    )
+                    .child(
+                        Button::new("zoom-in")
+                            .ghost()
+                            .icon(IconName::Plus)
+                            .tooltip("Zoom in")
+                            .disabled(!has_data)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.map.update(cx, |map, cx| map.zoom_by(1.25, cx));
+                            })),
+                    )
+                    .child(
+                        Button::new("fit-map")
+                            .ghost()
+                            .icon(IconName::Maximize)
+                            .tooltip("Fit visible layers")
+                            .disabled(!has_data)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.map.update(cx, |map, cx| map.fit(cx));
+                            })),
+                    ),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(map_controls)
     }
 
     fn top_menu_button(&mut self, menu: AppMenu, cx: &mut Context<Self>) -> AnyElement {
@@ -1107,22 +1295,6 @@ fn recent_menu(
     })
 }
 
-fn render_titlebar() -> impl IntoElement + use<> {
-    TitleBar::new()
-        .h_8()
-        .w_full()
-        .flex_shrink_0()
-        .border_b_1()
-        .border_color(BORDER)
-        .bg(PANEL)
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .child("rshper"),
-        )
-}
-
 fn recent_files_path() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -1185,6 +1357,11 @@ fn target_for_open(current: Option<&CrsInfo>, path: &Path) -> Result<CrsInfo, Ma
     }
 }
 
+fn random_layer_color(id: LayerId) -> Color {
+    let value = RandomState::new().hash_one(id);
+    Color::new(value as u8, (value >> 8) as u8, (value >> 16) as u8)
+}
+
 fn tree_from_dataset(dataset: VectorDataset) -> LayerTree {
     let mut tree = LayerTree::from_dataset(dataset);
     let ids = tree.layers().map(|node| node.id).collect::<Vec<_>>();
@@ -1230,6 +1407,53 @@ mod tests {
         assert_eq!(tree.visible_layers().len(), 1);
         assert_eq!(tree.visible_layers()[0].name, "demo");
         assert_eq!(tree.group(tree.root()).unwrap().children().len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn loaded_layers_use_random_constant_colors(cx: &mut TestAppContext) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../rshp/examples/data/attributes.geojson");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut app = RshperApp::with_recent_files_path(cx, None);
+            app.open_and_report(&path, cx);
+            app.symbology_editor.methods.insert(
+                crate::symbology::SymbologyTab::Fill,
+                rshp::symbology::MappingMethod::Continuous,
+            );
+            app.open_and_report(path, cx);
+            app
+        });
+
+        assert!(cx.read(|cx| { view.read(cx).symbology_editor.color_pickers.is_empty() }));
+        assert!(cx.read(|cx| {
+            [
+                crate::symbology::SymbologyTab::Fill,
+                crate::symbology::SymbologyTab::Color,
+                crate::symbology::SymbologyTab::Pattern,
+            ]
+            .into_iter()
+            .all(|tab| {
+                view.read(cx).symbology_editor.methods.get(&tab)
+                    == Some(&rshp::symbology::MappingMethod::Constant)
+            })
+        }));
+        assert!(cx.read(|cx| {
+            let style = view
+                .read(cx)
+                .map
+                .read(cx)
+                .layer_symbology(LayerId(1))
+                .unwrap();
+            [
+                &style.points.fill,
+                &style.points.col,
+                &style.lines.col,
+                &style.polygons.fill,
+                &style.polygons.col,
+            ]
+            .into_iter()
+            .all(|value| matches!(value, SymbolValue::Constant(_)))
+        }));
     }
 
     #[gpui_kit::test]
@@ -1439,6 +1663,38 @@ mod tests {
         cx.simulate_click(fill.center(), Default::default());
         let size = cx.debug_bounds("section-Size").expect("size tab");
         cx.simulate_click(size.center(), Default::default());
+        let point_size = cx
+            .debug_bounds("size-point-input")
+            .expect("point size input");
+        assert!(cx.debug_bounds("size-line-input").is_none());
+        assert!(cx.debug_bounds("size-polygon-input").is_none());
+        cx.simulate_click(point_size.center(), Default::default());
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        cx.simulate_keystrokes(select_all);
+        cx.simulate_input("3.25");
+        cx.simulate_keystrokes("enter");
+        let point_size_value = |cx: &gpui_kit::App| {
+            view.read(cx)
+                .map
+                .read(cx)
+                .layer_symbology(LayerId(1))
+                .unwrap()
+                .points
+                .size
+                .clone()
+        };
+        assert_eq!(cx.read(point_size_value), SymbolValue::Constant(3.25));
+        for invalid in ["0", "-2", "abc", ""] {
+            cx.simulate_keystrokes(select_all);
+            cx.simulate_input(invalid);
+            cx.simulate_keystrokes("enter");
+            assert_eq!(cx.read(point_size_value), SymbolValue::Constant(3.25));
+        }
+
         let classified = cx
             .debug_bounds("Size-mapping-Classified")
             .expect("classified mapping");
@@ -1842,6 +2098,10 @@ mod tests {
         assert!(!cx.read(|cx| view.read(cx).attributes_open));
         assert!(cx.debug_bounds("layer-1").is_some());
         assert!(cx.debug_bounds("layer-2").is_some());
+        assert_eq!(cx.read(|cx| view.read(cx).layer_title(cx)), "first");
+        let second = cx.debug_bounds("layer-select-2").expect("second layer");
+        cx.simulate_click(second.center(), Default::default());
+        assert_eq!(cx.read(|cx| view.read(cx).layer_title(cx)), "second");
         assert_eq!(
             cx.read(|cx| view.read(cx).map.read(cx).tree().visible_layers().len()),
             1

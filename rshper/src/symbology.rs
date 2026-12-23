@@ -4,17 +4,19 @@ use std::{
     rc::Rc,
 };
 
+use geo_types::Geometry;
 use gpui_kit::{
     AnyElement, BorderStyle, Bounds, Context, Corners, Entity, PathBuilder, PathPromptOptions,
     Pixels, SharedString, Subscription, Window,
     base::IndexPath,
     canvas,
     component::{
-        Sizable,
+        ActiveTheme, Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
-        input::{InputEvent, InputState, NumberInput},
+        input::{InputEvent, InputState, NumberInput, StepAction},
+        label::Label,
         select::{Select, SelectEvent, SelectItem, SelectState},
     },
     div, fill, point,
@@ -29,7 +31,7 @@ use rshp::{
     },
 };
 
-use crate::{app::RshperApp, theme::*};
+use crate::{app::RshperApp, theme::panel_header};
 
 type ContinuousParts = ([f64; 2], Vec<(f64, f64)>);
 
@@ -118,6 +120,8 @@ pub struct SymbologyEditor {
     pub subscriptions: Vec<Subscription>,
     pub enabled: BTreeSet<SymbologyTab>,
     pub collapsed: BTreeSet<SymbologyTab>,
+    size_inputs: BTreeMap<SizeTarget, SizeInput>,
+    pub(crate) field_types: BTreeMap<LayerId, MappingFields>,
 }
 
 impl Default for SymbologyEditor {
@@ -138,6 +142,8 @@ impl Default for SymbologyEditor {
             color_pickers: BTreeMap::new(),
             subscriptions: Vec::new(),
             enabled: SymbologyTab::ALL.into_iter().collect(),
+            field_types: BTreeMap::new(),
+            size_inputs: BTreeMap::new(),
             collapsed: [
                 SymbologyTab::Size,
                 SymbologyTab::Shape,
@@ -158,6 +164,31 @@ pub const PALETTE: [Color; 6] = [
     Color::new(0xd9, 0x77, 0x06),
     Color::new(0x08, 0x91, 0xb2),
 ];
+
+impl SymbologyEditor {
+    fn reset_size_inputs(&mut self) {
+        self.size_inputs.clear();
+    }
+
+    pub(crate) fn select_size_style(&mut self, style: Option<&LayerSymbology>) {
+        self.reset_size_inputs();
+        let method = style
+            .and_then(|style| {
+                [&style.points.size, &style.lines.lwd, &style.polygons.lwd]
+                    .into_iter()
+                    .find_map(|value| match value {
+                        SymbolValue::Constant(_) => None,
+                        SymbolValue::Mapped(scale) => Some(match scale {
+                            Scale::Continuous { .. } => MappingMethod::Continuous,
+                            Scale::Classified { .. } => MappingMethod::Classified,
+                            Scale::Discrete { .. } => MappingMethod::Discrete,
+                        }),
+                    })
+            })
+            .unwrap_or(MappingMethod::Constant);
+        self.methods.insert(SymbologyTab::Size, method);
+    }
+}
 
 impl RshperApp {
     pub(crate) fn toggle_symbology_editor(&mut self, cx: &mut Context<Self>) {
@@ -203,6 +234,7 @@ impl RshperApp {
             .map(|tab| self.render_symbology_section(id, &fields, tab, window, cx))
             .collect::<Vec<_>>();
 
+        let theme = cx.theme();
         div()
             .id("symbology-panel")
             .w_80()
@@ -211,32 +243,22 @@ impl RshperApp {
             .flex()
             .flex_col()
             .border_l_1()
-            .border_color(BORDER)
-            .bg(PANEL)
+            .border_color(theme.sidebar_border)
+            .bg(theme.sidebar)
+            .text_color(theme.sidebar_foreground)
             .child(
-                div()
-                    .h_8()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_1()
-                    .border_b_1()
-                    .border_color(BORDER_VARIANT)
-                    .text_sm()
-                    .child(format!("Symbology | {layer_name}"))
-                    .child(
-                        Button::new("symbology-close")
-                            .ghost()
-                            .xsmall()
-                            .label("Hide")
-                            .debug_selector(|| "symbology-close".into())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.symbology_editor.open = false;
-                                this.symbology_editor.attribute_dropdown = None;
-                                cx.notify();
-                            })),
-                    ),
+                panel_header(format!("Symbology · {layer_name}"), cx).child(
+                    Button::new("symbology-close")
+                        .ghost()
+                        .xsmall()
+                        .label("Hide")
+                        .debug_selector(|| "symbology-close".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.symbology_editor.open = false;
+                            this.symbology_editor.attribute_dropdown = None;
+                            cx.notify();
+                        })),
+                ),
             )
             .child(
                 div()
@@ -246,7 +268,7 @@ impl RshperApp {
                     .gap_1()
                     .p_2()
                     .border_b_1()
-                    .border_color(BORDER_VARIANT)
+                    .border_color(cx.theme().border)
                     .children(SymbologyTab::ALL.map(|tab| {
                         let checked = self.symbology_editor.enabled.contains(&tab);
                         parameter_checkbox(
@@ -295,16 +317,25 @@ impl RshperApp {
             .flex()
             .flex_col()
             .border_b_1()
-            .border_color(BORDER_VARIANT)
+            .border_color(cx.theme().border)
             .child(
                 Button::new(SharedString::from(format!("section-{}", tab.label())))
                     .ghost()
-                    .xsmall()
-                    .label(format!(
-                        "{} {}",
-                        if collapsed { "+" } else { "-" },
-                        tab.label()
-                    ))
+                    .small()
+                    .w_full()
+                    .px_3()
+                    .accessibility_label(tab.label())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .w_full()
+                            .gap_2()
+                            .child(div().w_3().child(if collapsed { "▸" } else { "▾" }))
+                            .child(
+                                Label::new(tab.label()).font_weight(gpui_kit::FontWeight::SEMIBOLD),
+                            ),
+                    )
                     .debug_selector(|| format!("section-{}", tab.label()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.symbology_editor.tab = tab;
@@ -337,14 +368,17 @@ impl RshperApp {
         let filtered_fields = if method == MappingMethod::Constant {
             fields.to_vec()
         } else {
-            self.selected_layer
-                .and_then(|id| self.map.read(cx).tree().layer(id))
-                .map(|layer| match method {
-                    MappingMethod::Discrete => discrete_attributes(layer),
-                    MappingMethod::Continuous | MappingMethod::Classified => {
-                        numeric_attributes(layer)
-                    }
-                    MappingMethod::Constant => Vec::new(),
+            self.map
+                .read(cx)
+                .tree()
+                .layer(id)
+                .map(|layer| {
+                    self.symbology_editor
+                        .field_types
+                        .entry(id)
+                        .or_insert_with(|| MappingFields::new(layer))
+                        .available(method)
+                        .to_vec()
                 })
                 .unwrap_or_default()
         };
@@ -399,14 +433,7 @@ impl RshperApp {
                 SymbologyTab::Fill | SymbologyTab::Color => {
                     self.render_color_controls(id, tab, window, cx)
                 }
-                SymbologyTab::Size => div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(number_row("Point size", NumberTarget::PointSize, cx))
-                    .child(number_row("Line lwd", NumberTarget::LineWidth, cx))
-                    .child(number_row("Polygon lwd", NumberTarget::PolygonWidth, cx))
-                    .into_any(),
+                SymbologyTab::Size => self.render_size_controls(id, window, cx),
                 SymbologyTab::Shape => self.render_shape_controls(cx),
                 SymbologyTab::Alpha => div()
                     .flex()
@@ -528,6 +555,7 @@ impl RshperApp {
         let canvas_bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
         let layout_bounds = canvas_bounds.clone();
         let paint_curve = curve.clone();
+        let accent = cx.theme().primary;
         div()
             .flex()
             .flex_col()
@@ -540,8 +568,8 @@ impl RshperApp {
                     .h_24()
                     .rounded_sm()
                     .border_1()
-                    .border_color(BORDER)
-                    .bg(EDITOR)
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
                     .child(
                         canvas(
                             move |bounds, _, _| {
@@ -558,7 +586,7 @@ impl RshperApp {
                                     }
                                 }
                                 if let Ok(path) = path.build() {
-                                    window.paint_path(path, ACCENT);
+                                    window.paint_path(path, accent);
                                 }
                                 for stop in &paint_curve {
                                     let center = curve_screen_position(bounds, *stop);
@@ -569,9 +597,9 @@ impl RshperApp {
                                             size: gpui_kit::size(radius * 2.0, radius * 2.0),
                                         },
                                         Corners::all(radius),
-                                        ACCENT,
+                                        accent,
                                         px(0.0),
-                                        ACCENT,
+                                        accent,
                                         BorderStyle::default(),
                                     ));
                                 }
@@ -653,7 +681,7 @@ impl RshperApp {
             .child(
                 div()
                     .text_xs()
-                    .text_color(MUTED)
+                    .text_color(cx.theme().muted_foreground)
                     .child(format!("{:.2} → {:.2}", domain[0], domain[1])),
             )
             .children(
@@ -743,6 +771,7 @@ impl RshperApp {
             .map(|layer| histogram(layer, &attribute, value_count))
             .unwrap_or_default();
         let class_count = value_count;
+        let accent = cx.theme().primary;
         let histogram_canvas = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
@@ -757,7 +786,7 @@ impl RshperApp {
                             origin: point(px(x + 1.0), bounds.bottom_right().y - px(bar_height)),
                             size: gpui_kit::size(px((width - 2.0).max(1.0)), px(bar_height)),
                         },
-                        ACCENT.opacity(0.5),
+                        accent.opacity(0.5),
                     ));
                 }
             },
@@ -766,8 +795,8 @@ impl RshperApp {
         .h_16()
         .rounded_sm()
         .border_1()
-        .border_color(BORDER)
-        .bg(EDITOR);
+        .border_color(cx.theme().border)
+        .bg(cx.theme().background);
         let mut intervals = Vec::new();
         for (index, interval) in breaks.windows(2).enumerate() {
             let label = classified_value_label(self.map.read(cx).layer_symbology(id), tab, index);
@@ -1016,7 +1045,7 @@ impl RshperApp {
                     .insert((tab, index), state.clone());
                 state
             });
-        NumberInput::new(&state).small().into_any_element()
+        NumberInput::new(&state).small().h_8().into_any_element()
     }
 
     fn update_classified_break(
@@ -1353,12 +1382,11 @@ impl RshperApp {
     }
 
     pub(crate) fn apply_symbology_mapping(&mut self, cx: &mut Context<Self>) {
-        let Some(layer) = self
-            .selected_layer
-            .and_then(|id| self.map.read(cx).tree().layer(id).cloned())
-        else {
+        let Some(id) = self.selected_layer else {
             return;
         };
+        let tree = self.map.read(cx).shared_tree();
+        let Some(layer) = tree.layer(id) else { return };
         let tab = self.symbology_editor.tab;
         let method = self
             .symbology_editor
@@ -1368,15 +1396,19 @@ impl RshperApp {
             .unwrap_or(MappingMethod::Constant);
         let base =
             PALETTE[self.selected_layer.map(|id| id.0 as usize).unwrap_or(0) % PALETTE.len()];
+        if tab == SymbologyTab::Size {
+            self.symbology_editor.reset_size_inputs();
+        }
         if method == MappingMethod::Constant {
             self.update_symbology(|style| reset_tab(style, tab, base), cx);
             return;
         }
-        let available = match method {
-            MappingMethod::Discrete => discrete_attributes(&layer),
-            MappingMethod::Continuous | MappingMethod::Classified => numeric_attributes(&layer),
-            MappingMethod::Constant => Vec::new(),
-        };
+        let available = self
+            .symbology_editor
+            .field_types
+            .entry(id)
+            .or_insert_with(|| MappingFields::new(layer))
+            .available(method);
         let attribute = self
             .symbology_editor
             .attributes
@@ -1400,13 +1432,13 @@ impl RshperApp {
             |style| match tab {
                 SymbologyTab::Fill => {
                     let scale =
-                        color_scale_with_classes(method, &layer, &attribute, base, class_count);
+                        color_scale_with_classes(method, layer, &attribute, base, class_count);
                     style.points.fill = SymbolValue::Mapped(scale.clone());
                     style.polygons.fill = SymbolValue::Mapped(scale);
                 }
                 SymbologyTab::Color => {
                     let scale =
-                        color_scale_with_classes(method, &layer, &attribute, base, class_count);
+                        color_scale_with_classes(method, layer, &attribute, base, class_count);
                     style.points.col = SymbolValue::Mapped(scale.clone());
                     style.lines.col = SymbolValue::Mapped(scale.clone());
                     style.polygons.col = SymbolValue::Mapped(scale);
@@ -1414,44 +1446,44 @@ impl RshperApp {
                 SymbologyTab::Size => {
                     style.points.size = SymbolValue::Mapped(number_scale_with_classes(
                         method,
-                        &layer,
+                        layer,
                         &attribute,
                         class_count,
                         [4.0, 20.0],
                     ));
                     style.lines.lwd = SymbolValue::Mapped(number_scale_with_classes(
                         method,
-                        &layer,
+                        layer,
                         &attribute,
                         class_count,
                         [1.0, 6.0],
                     ));
                     style.polygons.lwd = SymbolValue::Mapped(number_scale_with_classes(
                         method,
-                        &layer,
+                        layer,
                         &attribute,
                         class_count,
                         [1.0, 4.0],
                     ));
                 }
                 SymbologyTab::Shape => {
-                    style.points.shape = SymbolValue::Mapped(point_shape_scale(&layer, &attribute));
-                    let line_scale = line_type_scale(&layer, &attribute);
+                    style.points.shape = SymbolValue::Mapped(point_shape_scale(layer, &attribute));
+                    let line_scale = line_type_scale(layer, &attribute);
                     style.lines.lty = SymbolValue::Mapped(line_scale.clone());
                     style.polygons.lty = SymbolValue::Mapped(line_scale);
-                    style.polygons.pattern = SymbolValue::Mapped(pattern_scale(&layer, &attribute));
+                    style.polygons.pattern = SymbolValue::Mapped(pattern_scale(layer, &attribute));
                 }
                 SymbologyTab::Alpha => {
                     let fill_scale = number_scale_with_classes(
                         method,
-                        &layer,
+                        layer,
                         &attribute,
                         class_count,
                         [0.2, 1.0],
                     );
                     let col_scale = number_scale_with_classes(
                         method,
-                        &layer,
+                        layer,
                         &attribute,
                         class_count,
                         [0.4, 1.0],
@@ -1465,14 +1497,14 @@ impl RshperApp {
                 SymbologyTab::Pattern => {
                     style.polygons.pattern_col = SymbolValue::Mapped(color_scale_with_classes(
                         method,
-                        &layer,
+                        layer,
                         &attribute,
                         base,
                         class_count,
                     ));
                     style.polygons.pattern_size = SymbolValue::Mapped(number_scale_with_classes(
                         method,
-                        &layer,
+                        layer,
                         &attribute,
                         class_count,
                         [1.0, 4.0],
@@ -1480,7 +1512,7 @@ impl RshperApp {
                     style.polygons.pattern_density =
                         SymbolValue::Mapped(number_scale_with_classes(
                             method,
-                            &layer,
+                            layer,
                             &attribute,
                             class_count,
                             [0.2, 0.9],
@@ -1512,6 +1544,112 @@ impl RshperApp {
         cx.notify();
     }
 
+    fn render_size_controls(
+        &mut self,
+        id: LayerId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let map = self.map.read(cx);
+        let Some(layer) = map.layer(id) else {
+            return div().into_any();
+        };
+        let mut targets = BTreeSet::new();
+        for feature in &layer.features {
+            SizeTarget::collect(&feature.geometry, &mut targets);
+            if targets.len() == 3 {
+                break;
+            }
+        }
+        let values = targets
+            .into_iter()
+            .map(|target| (target, target.current(map.layer_symbology(id))))
+            .collect::<Vec<_>>();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(values.into_iter().map(|(target, current)| {
+                let input = self
+                    .symbology_editor
+                    .size_inputs
+                    .entry(target)
+                    .or_insert_with(|| {
+                        let state = cx.new(|cx| {
+                            InputState::new(window, cx)
+                                .default_value(current.to_string())
+                                .step_by(|value, action, _| match action {
+                                    StepAction::Decrement if value <= 0.5 => value.max(0.0) / 2.0,
+                                    _ => 0.5,
+                                })
+                                .validate(|text, _| {
+                                    let mut decimal = false;
+                                    text.strip_prefix('-').unwrap_or(text).bytes().all(|byte| {
+                                        byte.is_ascii_digit()
+                                            || (byte == b'.'
+                                                && !std::mem::replace(&mut decimal, true))
+                                    })
+                                })
+                        });
+                        let subscription = cx.subscribe_in(
+                            &state,
+                            window,
+                            move |this, state, event, window, cx| {
+                                if this.selected_layer != Some(id)
+                                    || !matches!(
+                                        event,
+                                        InputEvent::Change
+                                            | InputEvent::Blur
+                                            | InputEvent::PressEnter { .. }
+                                    )
+                                {
+                                    return;
+                                }
+                                let text = state.read(cx).value();
+                                let value = text
+                                    .parse::<f32>()
+                                    .ok()
+                                    .filter(|value| value.is_finite() && *value > 0.0);
+                                let current = target.current(this.map.read(cx).layer_symbology(id));
+                                if let Some(value) = value {
+                                    if value != current {
+                                        this.update_symbology(
+                                            |style| {
+                                                *target.value_mut(style) =
+                                                    SymbolValue::Constant(value);
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                } else if !matches!(event, InputEvent::Change) {
+                                    state.update(cx, |state, cx| {
+                                        state.set_value(current.to_string(), window, cx)
+                                    });
+                                }
+                            },
+                        );
+                        SizeInput {
+                            state,
+                            _subscription: subscription,
+                        }
+                    });
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(Label::new(target.label()).text_sm())
+                    .child(
+                        div().debug_selector(|| target.selector().into()).child(
+                            NumberInput::new(&input.state)
+                                .w(px(144.0))
+                                .accessibility_label(target.label()),
+                        ),
+                    )
+            }))
+            .into_any()
+    }
+
     fn adjust_number(&mut self, target: NumberTarget, delta: f32, cx: &mut Context<Self>) {
         self.update_symbology(
             |style| {
@@ -1523,9 +1661,6 @@ impl RshperApp {
                     *value = SymbolValue::Constant((current + delta).clamp(minimum, maximum));
                 }
                 match target {
-                    NumberTarget::PointSize => adjust(&mut style.points.size, delta, 1.0, 64.0),
-                    NumberTarget::LineWidth => adjust(&mut style.lines.lwd, delta, 0.1, 16.0),
-                    NumberTarget::PolygonWidth => adjust(&mut style.polygons.lwd, delta, 0.1, 16.0),
                     NumberTarget::PatternSize => {
                         adjust(&mut style.polygons.pattern_size, delta, 0.1, 16.0)
                     }
@@ -1835,60 +1970,54 @@ fn next_pattern(pattern: FillPattern) -> FillPattern {
     VALUES[index % VALUES.len()]
 }
 
-fn discrete_attributes(layer: &VectorLayer) -> Vec<String> {
-    attributes(layer)
-        .into_iter()
-        .filter(|name| {
-            let mut values = layer.features.iter().filter_map(|feature| {
-                feature
-                    .attributes
-                    .iter()
-                    .find(|attribute| attribute.name == *name)
-                    .map(|attribute| &attribute.value)
-                    .filter(|value| !matches!(value, AttributeValue::Null))
-            });
-            let Some(first) = values.next() else {
-                return false;
-            };
-            matches!(first, AttributeValue::Integer(_) | AttributeValue::Text(_))
-                && values.all(|value| {
-                    matches!(value, AttributeValue::Integer(_) | AttributeValue::Text(_))
-                })
-        })
-        .collect()
+pub(crate) struct MappingFields {
+    numeric: Vec<String>,
+    discrete: Vec<String>,
 }
 
-fn numeric_attributes(layer: &VectorLayer) -> Vec<String> {
-    layer
-        .features
-        .first()
-        .map(|feature| {
-            feature
-                .attributes
-                .iter()
-                .map(|attribute| attribute.name.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|name| {
-            let mut values = layer.features.iter().filter_map(|feature| {
-                feature
-                    .attributes
-                    .iter()
-                    .find(|attribute| attribute.name == *name)
-                    .map(|attribute| &attribute.value)
-                    .filter(|value| !matches!(value, AttributeValue::Null))
-            });
-            let Some(first) = values.next() else {
-                return false;
-            };
-            matches!(first, AttributeValue::Integer(_) | AttributeValue::Real(_))
-                && values.all(|value| {
-                    matches!(value, AttributeValue::Integer(_) | AttributeValue::Real(_))
-                })
-        })
-        .collect()
+impl MappingFields {
+    fn new(layer: &VectorLayer) -> Self {
+        let fields = attributes(layer);
+        let mut kinds: BTreeMap<&str, u8> =
+            fields.iter().map(|field| (field.as_str(), 0)).collect();
+        const INTEGER: u8 = 1;
+        const REAL: u8 = 2;
+        const TEXT: u8 = 4;
+        for attribute in layer
+            .features
+            .iter()
+            .flat_map(|feature| &feature.attributes)
+        {
+            if let Some(kind) = kinds.get_mut(attribute.name.as_str()) {
+                *kind |= match attribute.value {
+                    AttributeValue::Null => 0,
+                    AttributeValue::Integer(_) => INTEGER,
+                    AttributeValue::Real(_) => REAL,
+                    AttributeValue::Text(_) => TEXT,
+                };
+            }
+        }
+        let mut numeric = Vec::new();
+        let mut discrete = Vec::new();
+        for field in &fields {
+            let kind = kinds[field.as_str()];
+            if kind != 0 && kind & TEXT == 0 {
+                numeric.push(field.clone());
+            }
+            if kind != 0 && kind & REAL == 0 {
+                discrete.push(field.clone());
+            }
+        }
+        Self { numeric, discrete }
+    }
+
+    fn available(&self, method: MappingMethod) -> &[String] {
+        match method {
+            MappingMethod::Continuous | MappingMethod::Classified => &self.numeric,
+            MappingMethod::Discrete => &self.discrete,
+            MappingMethod::Constant => &[],
+        }
+    }
 }
 
 fn histogram(layer: &VectorLayer, attribute: &str, bins: usize) -> Vec<usize> {
@@ -1936,11 +2065,78 @@ fn curve_value_at(bounds: Bounds<Pixels>, position: gpui_kit::Point<Pixels>) -> 
     (x as f64, y as f64)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SizeTarget {
+    Point,
+    Line,
+    Polygon,
+}
+
+struct SizeInput {
+    state: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+impl SizeTarget {
+    fn collect(geometry: &Geometry<f64>, targets: &mut BTreeSet<Self>) {
+        let target = match geometry {
+            Geometry::Point(_) | Geometry::MultiPoint(_) => Self::Point,
+            Geometry::Line(_) | Geometry::LineString(_) | Geometry::MultiLineString(_) => {
+                Self::Line
+            }
+            Geometry::Polygon(_)
+            | Geometry::MultiPolygon(_)
+            | Geometry::Rect(_)
+            | Geometry::Triangle(_) => Self::Polygon,
+            Geometry::GeometryCollection(collection) => {
+                for geometry in &collection.0 {
+                    Self::collect(geometry, targets);
+                }
+                return;
+            }
+        };
+        targets.insert(target);
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Point => "Point size",
+            Self::Line => "Line width",
+            Self::Polygon => "Polygon width",
+        }
+    }
+
+    fn selector(self) -> &'static str {
+        match self {
+            Self::Point => "size-point-input",
+            Self::Line => "size-line-input",
+            Self::Polygon => "size-polygon-input",
+        }
+    }
+
+    fn current(self, style: Option<&LayerSymbology>) -> f32 {
+        let (value, default) = match self {
+            Self::Point => (style.map(|style| &style.points.size), 8.0),
+            Self::Line => (style.map(|style| &style.lines.lwd), 2.0),
+            Self::Polygon => (style.map(|style| &style.polygons.lwd), 1.5),
+        };
+        match value {
+            Some(SymbolValue::Constant(value)) => *value,
+            _ => default,
+        }
+    }
+
+    fn value_mut(self, style: &mut LayerSymbology) -> &mut SymbolValue<f32> {
+        match self {
+            Self::Point => &mut style.points.size,
+            Self::Line => &mut style.lines.lwd,
+            Self::Polygon => &mut style.polygons.lwd,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum NumberTarget {
-    PointSize,
-    LineWidth,
-    PolygonWidth,
     PatternSize,
     PatternDensity,
     FillAlpha,
@@ -1959,9 +2155,10 @@ fn number_row(
         .child(div().w_24().child(label))
         .child(
             Button::new(SharedString::from(format!("{label}-minus")))
-                .ghost()
-                .xsmall()
-                .label("-")
+                .outline()
+                .with_size(px(32.0))
+                .w(px(34.0))
+                .label("−")
                 .debug_selector(|| format!("{label}-minus"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.adjust_number(target, -0.1, cx);
@@ -1969,8 +2166,9 @@ fn number_row(
         )
         .child(
             Button::new(SharedString::from(format!("{label}-plus")))
-                .ghost()
-                .xsmall()
+                .outline()
+                .with_size(px(32.0))
+                .w(px(34.0))
                 .label("+")
                 .debug_selector(|| format!("{label}-plus"))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2012,12 +2210,10 @@ fn editor_button(
 }
 
 fn section_label(label: &'static str) -> AnyElement {
-    div()
+    Label::new(label)
         .text_xs()
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-        .text_color(MUTED)
-        .child(label)
-        .into_any()
+        .into_any_element()
 }
 
 pub fn domain(layer: &VectorLayer, attribute: &str) -> [f64; 2] {

@@ -7,8 +7,8 @@ use std::path::PathBuf;
 
 use app::RshperApp;
 use gpui_kit::{
-    App, Bounds, TitlebarOptions, WindowBounds, WindowDecorations, WindowOptions, application,
-    assets::Assets, init, open_window, prelude::*, px, size,
+    App, Bounds, WindowBounds, WindowDecorations, WindowOptions, application, assets::Assets,
+    component::TitleBar, init, open_window, prelude::*, px, size,
 };
 
 fn main() {
@@ -19,18 +19,13 @@ fn main() {
         open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("rshper".into()),
-                    ..TitlebarOptions::default()
-                }),
                 window_decorations: Some(WindowDecorations::Client),
                 is_movable: true,
-                app_owns_titlebar_drag: true,
                 is_resizable: true,
                 is_minimizable: true,
                 window_min_size: Some(size(px(720.0), px(480.0))),
                 app_id: Some("rshper".into()),
-                ..WindowOptions::default()
+                ..TitleBar::window_options()
             },
             cx,
             move |window, cx| {
